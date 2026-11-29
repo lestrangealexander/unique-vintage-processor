@@ -69,6 +69,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout UniqueVintageProcessor::crea
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::tapeModel, 1 }, "Tape",
                                                         StringArray { "Tape Silk", "Tape Solid", "Tape Home", "Tape Garage", "Tape Cassette" }, 1));
     layout.add (fl (ParamIDs::tapeDrive, "Tape Drive", { -12.0f, 12.0f, 0.1f }, 0.0f, dbText));
+
+    // ADV. The proportions sit at x1 (= AMOUNT) by default; 0.5 on the host's slider is x1.
+    auto shareRange = NormalisableRange<float> (0.0f, 11.0f, 0.001f);
+    shareRange.setSkewForCentre (1.0f);
+    auto shareText = [] (float v, int) { return juce::String::charToString (0x00d7) + String (v, 2); };
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::suppShare, 3 }, "ADV Suppression", shareRange, 1.0f,
+                                                       AudioParameterFloatAttributes().withStringFromValueFunction (shareText)));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::harmShare, 3 }, "ADV Harmonics", shareRange, 1.0f,
+                                                       AudioParameterFloatAttributes().withStringFromValueFunction (shareText)));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::eqOn, 3 }, "ADV EQ On", false));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::eqDb, 3 }, "ADV EQ", NormalisableRange<float> (-6.0f, 6.0f, 0.1f), 0.0f,
+                                                       AudioParameterFloatAttributes().withStringFromValueFunction (dbText)));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::tapeLinear, 3 }, "Linear Phase Tape", false));
     return layout;
 }
 
@@ -88,6 +101,11 @@ UniqueVintageProcessor::UniqueVintageProcessor()
     pHpfFreq = apvts.getRawParameterValue (ParamIDs::hpfFreq);
     pHpfOn = apvts.getRawParameterValue (ParamIDs::hpfOn);
     pLpfFreq = apvts.getRawParameterValue (ParamIDs::lpfFreq);
+    pSuppShare = apvts.getRawParameterValue (ParamIDs::suppShare);
+    pHarmShare = apvts.getRawParameterValue (ParamIDs::harmShare);
+    pEqOn = apvts.getRawParameterValue (ParamIDs::eqOn);
+    pEqDb = apvts.getRawParameterValue (ParamIDs::eqDb);
+    pTapeLinear = apvts.getRawParameterValue (ParamIDs::tapeLinear);
     pOs = apvts.getRawParameterValue (ParamIDs::oversampling);
     pMix = apvts.getRawParameterValue (ParamIDs::mix);
     pDelta = apvts.getRawParameterValue (ParamIDs::delta);
@@ -125,6 +143,11 @@ uvp::EngineParams UniqueVintageProcessor::currentEngineParams() const
     p.tapeOn = pMoreColour->load() > 0.5f;
     p.tapeModel = (int) std::lround (pTapeModel->load());
     p.tapeDriveDb = pTapeDrive->load();
+    p.suppShare = pSuppShare->load();
+    p.harmShare = pHarmShare->load();
+    p.eqOn = pEqOn->load() > 0.5f;
+    p.eqDb = pEqDb->load();
+    p.tapeLinear = pTapeLinear->load() > 0.5f;
     return p;
 }
 
@@ -133,6 +156,7 @@ void UniqueVintageProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     const int ch = std::max (1, std::min (2, getTotalNumOutputChannels()));
     engine.setParams (currentEngineParams()); // ramps start at the session's settings, not the defaults
     engine.prepare (sampleRate, std::max (32, samplesPerBlock), ch);
+    reportedLatency.store (engine.getLatencySamples());
     setLatencySamples (engine.getLatencySamples());
 }
 
@@ -146,6 +170,14 @@ void UniqueVintageProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 
     const int nCh = std::min (2, buffer.getNumChannels());
     engine.process (buffer.getArrayOfWritePointers(), nCh, buffer.getNumSamples());
+
+    // TAPE PHASE switched: tell the host about the new latency (from the message thread)
+    const int latency = engine.getLatencySamples();
+    if (latency != reportedLatency.load (std::memory_order_relaxed))
+    {
+        reportedLatency.store (latency);
+        triggerAsyncUpdate();
+    }
 }
 
 void UniqueVintageProcessor::getStateInformation (juce::MemoryBlock& destData)

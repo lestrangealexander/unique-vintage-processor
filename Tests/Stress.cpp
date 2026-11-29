@@ -1,5 +1,6 @@
 // Developer tool: plugin-level robustness checks (what a validator would exercise):
 // sample rates, odd/oversized blocks, mono, random automation, constant latency, state round trip.
+#include <set>
 #include "PluginProcessor.h"
 #include <cmath>
 #include <cstdio>
@@ -9,10 +10,12 @@ namespace
 int failures = 0;
 void check (bool ok, const char* what) { if (! ok) { ++failures; std::printf ("  FAIL: %s\n", what); } }
 
-void randomise (UniqueVintageProcessor& p, juce::Random& r)
+/** Random values for every parameter. TAPE PHASE changes the latency, so it is left alone unless asked. */
+void randomise (UniqueVintageProcessor& p, juce::Random& r, bool includeTapePhase = false)
 {
+    auto* phase = p.apvts.getParameter (ParamIDs::tapeLinear);
     for (auto* prm : p.getParameters())
-        if (prm != p.getBypassParameter() || r.nextInt (8) == 0)
+        if ((prm != p.getBypassParameter() || r.nextInt (8) == 0) && (prm != phase || includeTapePhase))
             prm->setValueNotifyingHost (r.nextFloat());
 }
 } // namespace
@@ -31,6 +34,8 @@ int main()
             layout.outputBuses.add (chans == 2 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::mono());
             check (proc.setBusesLayout (layout), "bus layout accepted");
             proc.setPlayConfigDetails (chans, chans, sr, 512);
+            const bool linear = chans == 1; // TAPE PHASE: NATURAL for stereo, LINEAR for mono runs
+            proc.apvts.getParameter (ParamIDs::tapeLinear)->setValueNotifyingHost (linear ? 1.0f : 0.0f);
             proc.prepareToPlay (sr, 512);
             const int lat0 = proc.getLatencySamples();
             float peak = 0.0f;
@@ -63,9 +68,55 @@ int main()
             check (finite, "output finite");
             check (peak < 40.0f, "output bounded");
             check (proc.getLatencySamples() == lat0, "latency constant across settings");
-            std::printf ("%6.0f Hz %s: latency %d (%.1f ms), peak %.2f, %s\n", sr, chans == 2 ? "stereo" : "mono  ", lat0,
-                         1000.0 * lat0 / sr, peak, finite ? "finite" : "NON-FINITE");
+            std::printf ("%6.0f Hz %s %s: latency %d (%.1f ms), peak %.2f, %s\n", sr, chans == 2 ? "stereo" : "mono  ",
+                         linear ? "LINEAR " : "NATURAL", lat0, 1000.0 * lat0 / sr, peak, finite ? "finite" : "NON-FINITE");
         }
+
+    // TAPE PHASE flipped while playing (with everything else moving too): output stays finite and
+    // bounded, and the host is told the new latency
+    {
+        UniqueVintageProcessor proc;
+        proc.setPlayConfigDetails (2, 2, 48000.0, 512);
+        proc.prepareToPlay (48000.0, 512);
+        auto* phase = proc.apvts.getParameter (ParamIDs::tapeLinear);
+        std::set<int> seen;
+        bool finite = true, reported = true;
+        float peak = 0.0f;
+        juce::MidiBuffer midi;
+        int processed = 0, nextChange = 0, flips = 0;
+        while (processed < 48000 * 12)
+        {
+            const int n = 1 + rng.nextInt (1500);
+            juce::AudioBuffer<float> buf (2, n);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < n; ++i) buf.setSample (c, i, 0.3f * (rng.nextFloat() * 2.0f - 1.0f));
+            if (processed >= nextChange)
+            {
+                randomise (proc, rng, false);
+                if (rng.nextInt (3) == 0) { phase->setValueNotifyingHost (phase->getValue() > 0.5f ? 0.0f : 1.0f); ++flips; }
+                nextChange = processed + 2400 + rng.nextInt (24000);
+            }
+            proc.processBlock (buf, midi);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float y = buf.getSample (c, i);
+                    finite = finite && std::isfinite (y);
+                    peak = std::max (peak, std::abs (y));
+                }
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (1); // deliver the latency report
+            seen.insert (proc.getEngine().getLatencySamples());
+            reported = reported && proc.getLatencySamples() == proc.getEngine().getLatencySamples();
+            processed += n;
+        }
+        check (finite, "TAPE PHASE flips: output finite");
+        check (peak < 40.0f, "TAPE PHASE flips: output bounded");
+        check (seen.size() == 2, "TAPE PHASE flips: two latencies (NATURAL / LINEAR)");
+        check (reported, "TAPE PHASE flips: the host is told each new latency");
+        std::printf ("TAPE PHASE flipped %d times: latencies", flips);
+        for (int l : seen) std::printf (" %d", l);
+        std::printf (", peak %.2f, %s\n", peak, finite && reported ? "ok" : "PROBLEM");
+    }
 
     // state round trip
     {
@@ -102,6 +153,10 @@ int main()
         setv (ParamIDs::tapeDrive, 6.0f);
         setv (ParamIDs::lpfFreq, 12000.0f);
         setv (ParamIDs::mix, 0.0f);
+        setv (ParamIDs::tapeLinear, 1.0f);
+        setv (ParamIDs::suppShare, 0.3f);
+        setv (ParamIDs::eqOn, 1.0f);
+        setv (ParamIDs::eqDb, 6.0f);
         p.setPlayConfigDetails (2, 2, 48000.0, 512);
         p.prepareToPlay (48000.0, 512);
         const int lat = p.getLatencySamples();
@@ -126,7 +181,7 @@ int main()
             worst = std::max ({ worst, (double) std::abs (outL[(size_t) i] - inL[(size_t) (i - lat)]),
                                 (double) std::abs (outR[(size_t) i] - inR[(size_t) (i - lat)]) });
         check (worst == 0.0, "MIX 0 % gives back the input exactly (whole plug-in, from the first sample)");
-        std::printf ("MIX 0%% through the plug-in (HECTIC 11, IN +6, OUT -4, tape GARAGE +6): max |out - input| = %g\n", worst);
+        std::printf ("MIX 0%% through the plug-in (HECTIC 11, IN +6, OUT -4, tape GARAGE +6 LINEAR, ADV): max |out - input| = %g\n", worst);
     }
 
     // editor opens and closes cleanly

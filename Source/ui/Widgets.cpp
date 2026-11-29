@@ -34,13 +34,15 @@ void UVPLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w, i
     const float ringW = (float) pr.getWithDefault ("ringW", 4.0);
     const bool bipolar = (bool) pr.getWithDefault ("bipolar", false);
     const bool centreValue = (bool) pr.getWithDefault ("centreValue", false);
+    const bool onWhite = (bool) pr.getWithDefault ("onWhite", false);      // inside a white panel
+    const bool valueAlways = (bool) pr.getWithDefault ("valueAlways", false);
     const float cx = (float) x + (float) w * 0.5f, cy = (float) y + (float) h * 0.5f;
     const float a0 = -135.0f, a1 = 135.0f, av = a0 + (a1 - a0) * pos;
     const float rr = bodyR + ringW * 0.5f + std::max (4.0f, bodyR * 0.06f);
 
-    g.setColour (col::salmonDk);
+    g.setColour (onWhite ? col::yellow : col::salmonDk);
     strokeRound (g, arc (cx, cy, rr, a0, a1), ringW);
-    g.setColour (col::white);
+    g.setColour (onWhite ? col::salmonDk : col::white);
     if (bipolar)
     {
         const float s0 = std::min (0.0f, av), s1 = std::max (0.0f, av);
@@ -55,16 +57,18 @@ void UVPLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, int w, i
     else if (av - a0 > 0.5f)
         strokeRound (g, arc (cx, cy, rr, a0, av), ringW);
 
+    if (onWhite) g.setColour (col::white.interpolatedWith (col::yellow, 0.55f));
     g.fillEllipse (cx - bodyR, cy - bodyR, 2.0f * bodyR, 2.0f * bodyR);
-    const auto p1 = polar (cx, cy, bodyR * 0.42f, av), p2 = polar (cx, cy, bodyR * 0.8f, av);
+    const auto p1 = polar (cx, cy, bodyR * (valueAlways ? 0.62f : 0.42f), av), p2 = polar (cx, cy, bodyR * 0.86f, av);
     g.setColour (col::ink);
     juce::Path ptr;
     ptr.startNewSubPath (p1);
     ptr.lineTo (p2);
     strokeRound (g, ptr, std::max (2.6f, bodyR * 0.06f));
 
-    if (centreValue && (s.isMouseOverOrDragging() || s.isMouseButtonDown()))
-        drawText (g, s.getTextFromValue (s.getValue()), cx, cy + bodyR * 0.11f, font (Weight::Bold, bodyR * 0.26f), col::ink.withAlpha (0.75f));
+    if (centreValue && (valueAlways || s.isMouseOverOrDragging() || s.isMouseButtonDown()))
+        drawText (g, s.getTextFromValue (s.getValue()), cx, cy + bodyR * (valueAlways ? 0.16f : 0.11f),
+                  font (Weight::Bold, valueAlways ? bodyR * 0.46f : bodyR * 0.26f), col::ink.withAlpha (0.8f));
 }
 
 void UVPLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, float sliderPos, float, float,
@@ -74,24 +78,32 @@ void UVPLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int w, i
     const bool fill = (bool) pr.getWithDefault ("fill", true);
     const bool valueOnHover = (bool) pr.getWithDefault ("valueOnHover", false);
     const int decimals = (int) pr.getWithDefault ("decimals", -1);
+    const bool onWhite = (bool) pr.getWithDefault ("onWhite", false);
+    const bool bipolar = (bool) pr.getWithDefault ("bipolar", false);
     const float cy = (float) (y + h) - 11.0f;
     const float x0 = (float) x, x1 = (float) (x + w);
 
     juce::Path track;
     track.startNewSubPath (x0, cy);
     track.lineTo (x1, cy);
-    g.setColour (col::salmonDk);
+    g.setColour (onWhite ? col::yellow : col::salmonDk);
     strokeRound (g, track, 6.0f);
-    if (fill && sliderPos > x0 + 0.5f)
+    const float from = bipolar ? (float) s.getPositionOfValue (0.0) : x0;
+    if (fill && std::abs (sliderPos - from) > 0.5f)
     {
         juce::Path f;
-        f.startNewSubPath (x0, cy);
+        f.startNewSubPath (from, cy);
         f.lineTo (sliderPos, cy);
-        g.setColour (col::white);
+        g.setColour (onWhite ? col::salmonDk : col::white);
         strokeRound (g, f, 6.0f);
     }
     g.setColour (col::white);
     g.fillEllipse (sliderPos - 11.0f, cy - 11.0f, 22.0f, 22.0f);
+    if (onWhite)
+    {
+        g.setColour (col::yellowLn);
+        g.drawEllipse (sliderPos - 10.25f, cy - 10.25f, 20.5f, 20.5f, 1.5f);
+    }
     g.setColour (col::ink);
     g.fillEllipse (sliderPos - 3.2f, cy - 3.2f, 6.4f, 6.4f);
 
@@ -538,6 +550,62 @@ void Analyser::paint (juce::Graphics& g)
     g.fillRoundedRectangle (lx + 160.0f, ly - 7.0f, 12.0f, 7.0f, 2.0f);
     drawText (g, "SUPPRESSION", lx + 178.0f, ly, lf, col::ink.withAlpha (0.55f), Anchor::Start);
     g.restoreState();
+}
+
+//==============================================================================
+void ResetButton::paintButton (juce::Graphics& g, bool over, bool down)
+{
+    const auto b = getLocalBounds().toFloat();
+    if (over || down)
+    {
+        g.setColour (col::yellow.withAlpha (down ? 1.0f : 0.7f));
+        g.fillEllipse (b);
+    }
+    // circular arrow
+    const float cx = b.getCentreX(), cy = b.getCentreY(), r = b.getWidth() * 0.27f;
+    g.setColour (col::ink);
+    strokeRound (g, arc (cx, cy, r, -30.0f, 250.0f), 2.0f);
+    const auto tip = polar (cx, cy, r, -30.0f);
+    juce::Path head;
+    head.startNewSubPath (tip.translated (-4.6f, -2.2f));
+    head.lineTo (tip.translated (0.6f, 0.9f));
+    head.lineTo (tip.translated (1.6f, -4.9f));
+    strokeRound (g, head, 2.0f);
+}
+
+SegmentedSwitch::SegmentedSwitch (const juce::String& left, const juce::String& right) : labels { left, right }
+{
+    setRepaintsOnMouseActivity (true);
+}
+
+void SegmentedSwitch::setSelected (int index)
+{
+    if (index != selected) { selected = index; repaint(); }
+}
+
+void SegmentedSwitch::paint (juce::Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat();
+    g.setColour (col::yellow);
+    g.fillRoundedRectangle (b, b.getHeight() * 0.5f);
+    const float half = b.getWidth() * 0.5f;
+    const auto sel = b.withWidth (half).translated (selected == 1 ? half : 0.0f, 0.0f).reduced (2.0f);
+    g.setColour (col::ink);
+    g.fillRoundedRectangle (sel, sel.getHeight() * 0.5f);
+    const auto f = font (Weight::Bold, 10.0f, 1.2f);
+    for (int i = 0; i < 2; ++i)
+        drawText (g, labels[i], b.getX() + half * ((float) i + 0.5f), b.getCentreY() + 10.0f * 0.36f, f,
+                  i == selected ? col::white : col::ink.withAlpha (isMouseOver() ? 0.85f : 0.6f));
+}
+
+void SegmentedSwitch::mouseDown (const juce::MouseEvent& e)
+{
+    const int i = e.position.x < (float) getWidth() * 0.5f ? 0 : 1;
+    if (i != selected)
+    {
+        setSelected (i);
+        if (onChange != nullptr) onChange (i);
+    }
 }
 
 //==============================================================================

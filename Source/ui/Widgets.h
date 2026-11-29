@@ -122,6 +122,29 @@ public:
     void paintButton (juce::Graphics&, bool over, bool down) override;
 };
 
+/** Circular-arrow icon button (ADV reset). */
+class ResetButton final : public juce::Button
+{
+public:
+    ResetButton() : juce::Button ("reset") {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+};
+
+/** Two-way choice drawn as one pill, the chosen half charcoal. */
+class SegmentedSwitch final : public juce::Component
+{
+public:
+    SegmentedSwitch (const juce::String& left, const juce::String& right);
+    std::function<void (int)> onChange;
+    void setSelected (int index);
+    int getSelected() const noexcept { return selected; }
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+private:
+    juce::String labels[2];
+    int selected = 0;
+};
+
 /** MENU / SAVE halves of the white pill in the top strip. */
 class ZoneButton final : public juce::Button
 {

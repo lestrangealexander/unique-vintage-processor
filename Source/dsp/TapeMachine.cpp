@@ -45,8 +45,29 @@ void TapeMachine::prepare (double sampleRate, int numChannels, int maxBlockSize)
         c.dry.prepare (maxOsLatency + centreDelay + 8);
         c.dry.setDelay (maxOsLatency + centreDelay);
     }
+    // LINEAR: every model's playback response, designed now so a model change never computes on the audio thread
+    linEq.prepare (fs, numCh, kNumTapeModels);
+    for (int m = 0; m < kNumTapeModels; ++m)
+    {
+        Biquad b[5];
+        setPlaybackEq (tapeModel (m), fs, b[0], b[1], b[2], b[3], b[4]);
+        linEq.design (m, [&] (double f)
+        {
+            double g = 1.0;
+            for (const auto& q : b) g *= q.magnitude (fs, f);
+            return g;
+        });
+    }
+    linLatency = linEq.getLatencySamples();
+    for (int c = 0; c < 2; ++c)
+    {
+        linPad[(size_t) c].prepare (maxOsLatency + 4);
+        linDry[(size_t) c].prepare (maxOsLatency + linLatency + 4);
+        linDry[(size_t) c].setDelay (maxOsLatency + linLatency);
+    }
     dryBuf.setSize (numCh, maxBlock, false, false, true);
     wowDelay.assign ((size_t) maxBlock, 0.0f);
+    onBuf.assign ((size_t) maxBlock, 1.0f);
     onRamp.reset (fs, 0.03, targetOn ? 1.0f : 0.0f);
     switchGain.reset (fs, 0.012, 1.0f);
     rng.seed (0x51A7C0DEu);
@@ -66,18 +87,49 @@ void TapeMachine::configure (int m, int osIndex)
         c.rec.setZeroPole (fsOs, d.recZeroHz, d.recPoleHz);
         c.recInv.setInverseOf (c.rec);
         c.ja.setParams (d.core);
-        c.bump.setPeak (fs, d.bumpHz, d.bumpQ, d.bumpDb);
-        c.dip.setPeak (fs, d.dipHz, d.dipQ, d.dipDb);
-        c.hp.setHighPass (fs, d.hpHz, d.hpQ);
-        if (d.lpHz < 0.45 * fs) c.lp.setLowPass (fs, d.lpHz, d.lpQ); else c.lp.setIdentity();
-        if (d.wearShelfDb != 0.0) c.wear.setHighShelf (fs, d.wearShelfHz, 0.7, d.wearShelfDb); else c.wear.setIdentity();
+        setPlaybackEq (d, fs, c.bump, c.dip, c.hp, c.lp, c.wear);
     }
+    for (auto& p : linPad) p.setDelay (maxOsLatency - osLatency[(size_t) osIndex]);
     scrapeBp.setCoefs (1, 0, -1, 1, 0, 0); // replaced below
     {
         // band-pass around 3 kHz for scrape flutter (RBJ constant 0 dB peak gain)
         const double w = kTwoPi * std::min (3000.0, 0.4 * fs) / fs, q = 2.0, al = std::sin (w) / (2 * q), cw = std::cos (w);
         scrapeBp.setCoefs (al, 0, -al, 1 + al, -2 * cw, 1 - al);
     }
+}
+
+void TapeMachine::setPlaybackEq (const TapeModelDef& d, double sr, Biquad& bump, Biquad& dip, Biquad& hp, Biquad& lp, Biquad& wear) noexcept
+{
+    bump.setPeak (sr, d.bumpHz, d.bumpQ, d.bumpDb);
+    dip.setPeak (sr, d.dipHz, d.dipQ, d.dipDb);
+    hp.setHighPass (sr, d.hpHz, d.hpQ);
+    if (d.lpHz < 0.45 * sr) lp.setLowPass (sr, d.lpHz, d.lpQ); else lp.setIdentity();
+    if (d.wearShelfDb != 0.0) wear.setHighShelf (sr, d.wearShelfHz, 0.7, d.wearShelfDb); else wear.setIdentity();
+}
+
+void TapeMachine::setLinear (bool on) noexcept
+{
+    if (on == linear) return;
+    linear = on;
+    // the output is muted while this happens: take any pending change now and start both paths clean
+    if (requestedModel != model || requestedOs != osIdx)
+    {
+        model = requestedModel;
+        osIdx = requestedOs;
+        configure (model, osIdx);
+    }
+    reset();
+}
+
+void TapeMachine::applyPendingSwitch() noexcept
+{
+    // only ever called with the tape's input faded out and its insides played out
+    const bool osChanged = requestedOs != osIdx;
+    model = requestedModel;
+    osIdx = requestedOs;
+    configure (model, osIdx);
+    if (osChanged) os[(size_t) osIdx]->reset(); // it holds whatever it last played
+    linEq.select (model);
 }
 
 void TapeMachine::reset()
@@ -98,6 +150,12 @@ void TapeMachine::reset()
     onRamp.snap (targetOn ? 1.0f : 0.0f);
     switchGain.snap (1.0f);
     switchState = 0;
+    linEq.reset();
+    linEq.select (model);
+    for (auto* arr : { &linPad, &linDry })
+        for (auto& dl : *arr) dl.reset();
+    silentRun = 0;
+    holdRemaining = 0;
 }
 
 void TapeMachine::updateTransport (int n) noexcept
@@ -149,54 +207,10 @@ void TapeMachine::updateTransport (int n) noexcept
     }
 }
 
-void TapeMachine::process (float* const* ch, int nCh, int n) noexcept
+void TapeMachine::runMagnetics (float* const* ch, int nCh, int n) noexcept
 {
-    nCh = std::min (nCh, numCh);
-    if (n <= 0) return;
-
-    if ((requestedModel != model || requestedOs != osIdx) && switchState == 0)
-    {
-        switchState = 1;
-        switchGain.setTarget (0.0f);
-    }
-    if (switchState == 1 && ! switchGain.isRamping() && switchGain.getCurrent() <= 0.0f)
-    {
-        model = requestedModel;
-        osIdx = requestedOs;
-        configure (model, osIdx);
-        os[(size_t) osIdx]->reset();
-        for (auto& c : chans) { c.rec.reset(); c.recInv.reset(); c.ja.reset(); }
-        switchState = 0;
-        switchGain.setTarget (1.0f);
-    }
-    onRamp.setTarget (targetOn ? 1.0f : 0.0f);
-
-    const bool fullyOff = ! targetOn && ! onRamp.isRamping() && onRamp.getCurrent() <= 0.0f;
-    if (fullyOff)
-    {
-        for (int c = 0; c < nCh; ++c)
-        {
-            auto& C = chans[(size_t) c];
-            for (int i = 0; i < n; ++i)
-            {
-                const float x = ch[c][i];
-                C.delay.push (x);   // keep the transport line primed
-                ch[c][i] = C.dry.process (x);
-            }
-        }
-        currentDriveDb = targetDriveDb;
-        return;
-    }
-
+    // record EQ -> hysteresis (oversampled) -> inverse record EQ, in place
     const auto& d = tapeModel (model);
-    for (int c = 0; c < nCh; ++c) dryBuf.copyFrom (c, 0, ch[c], n);
-
-    // tape drive trim into the machine (compensated on the way out)
-    const float g0 = dbToGain (currentDriveDb), g1 = dbToGain (targetDriveDb);
-    for (int c = 0; c < nCh; ++c)
-        for (int i = 0; i < n; ++i)
-            ch[c][i] *= g0 + (g1 - g0) * (float) (i + 1) / (float) n;
-
     juce::dsp::AudioBlock<float> block (ch, (size_t) nCh, (size_t) n);
     auto up = os[(size_t) osIdx]->processSamplesUp (block);
     const int nUp = (int) up.getNumSamples();
@@ -215,6 +229,118 @@ void TapeMachine::process (float* const* ch, int nCh, int n) noexcept
         }
     }
     os[(size_t) osIdx]->processSamplesDown (block);
+}
+
+void TapeMachine::processLinear (float* const* ch, int nCh, int n) noexcept
+{
+    // tape in (x on) -> pad -> FIR -> out;  dry (x (1 - on)) -> delay -> out. Both fades act on the
+    // input, so the halves line up exactly and the tape always starts from silence.
+    for (int c = 0; c < nCh; ++c) dryBuf.copyFrom (c, 0, ch[c], n);
+    const float g0 = dbToGain (currentDriveDb), g1 = dbToGain (targetDriveDb);
+    for (int i = 0; i < n; ++i)
+    {
+        const float on = onBuf[(size_t) i];
+        const float drive = g0 + (g1 - g0) * (float) (i + 1) / (float) n;
+        for (int c = 0; c < nCh; ++c)
+        {
+            ch[c][i] *= drive * on;
+            dryBuf.getWritePointer (c)[i] *= 1.0f - on;
+        }
+    }
+    runMagnetics (ch, nCh, n);
+    for (int c = 0; c < nCh; ++c)
+        for (int i = 0; i < n; ++i)
+            ch[c][i] = linPad[(size_t) c].process (ch[c][i]) / (g0 + (g1 - g0) * (float) (i + 1) / (float) n);
+    linEq.process (ch, nCh, n);
+    for (int c = 0; c < nCh; ++c)
+    {
+        const float* dr = dryBuf.getReadPointer (c);
+        for (int i = 0; i < n; ++i)
+            ch[c][i] += linDry[(size_t) c].process (dr[i]);
+    }
+}
+
+void TapeMachine::process (float* const* ch, int nCh, int n) noexcept
+{
+    nCh = std::min (nCh, numCh);
+    if (n <= 0) return;
+
+    // Model / oversampling change: fade the tape's input out, let what is inside play out, swap,
+    // fade back in. Nothing is reset mid-signal, so nothing clicks (the clean signal fills the gap).
+    const bool pending = requestedModel != model || requestedOs != osIdx;
+    if (pending && switchState == 0)
+    {
+        switchState = 1;
+        switchGain.setTarget (0.0f);
+    }
+    if (switchState == 1 && ! switchGain.isRamping() && switchGain.getCurrent() <= 0.0f)
+    {
+        switchState = 2;
+        holdRemaining = linear ? maxOsLatency + 64 + linEq.getFlushSamples() : maxOsLatency + (int) (0.01 * fs);
+    }
+    onRamp.setTarget (targetOn ? 1.0f : 0.0f);
+
+    // Off and everything inside has played out: the tape is just its delay. Changes land at once.
+    const bool offSettled = ! targetOn && ! onRamp.isRamping() && onRamp.getCurrent() <= 0.0f;
+    const int quietNeeded = linear ? maxOsLatency + 64 + linEq.getFlushSamples() : maxOsLatency + 2 * centreDelay + (int) (0.05 * fs);
+    if (offSettled && silentRun >= quietNeeded)
+    {
+        if (pending || switchState != 0)
+        {
+            applyPendingSwitch();
+            switchState = 0;
+            switchGain.snap (1.0f);
+        }
+        for (int c = 0; c < nCh; ++c)
+        {
+            auto& dl = linear ? linDry[(size_t) c] : chans[(size_t) c].dry;
+            for (int i = 0; i < n; ++i) ch[c][i] = dl.process (ch[c][i]);
+        }
+        currentDriveDb = targetDriveDb;
+        return;
+    }
+
+    bool silent = true;
+    for (int i = 0; i < n; ++i)
+    {
+        onBuf[(size_t) i] = onRamp.next() * switchGain.next();
+        silent = silent && onBuf[(size_t) i] <= 0.0f;
+    }
+
+    if (linear)
+        processLinear (ch, nCh, n);
+    else
+        processNatural (ch, nCh, n);
+
+    currentDriveDb = targetDriveDb;
+    silentRun = silent ? silentRun + n : 0;
+    if (switchState == 2 && (holdRemaining -= n) <= 0)
+    {
+        applyPendingSwitch();
+        switchState = 0;
+        switchGain.setTarget (1.0f);
+    }
+}
+
+void TapeMachine::processNatural (float* const* ch, int nCh, int n) noexcept
+{
+    const auto& d = tapeModel (model);
+    for (int c = 0; c < nCh; ++c) dryBuf.copyFrom (c, 0, ch[c], n);
+
+    // tape drive trim into the machine (compensated on the way out); the on/off fade acts here too
+    const float g0 = dbToGain (currentDriveDb), g1 = dbToGain (targetDriveDb);
+    for (int i = 0; i < n; ++i)
+    {
+        const float on = onBuf[(size_t) i];
+        const float drive = g0 + (g1 - g0) * (float) (i + 1) / (float) n;
+        for (int c = 0; c < nCh; ++c)
+        {
+            ch[c][i] *= drive * on;
+            dryBuf.getWritePointer (c)[i] *= 1.0f - on;
+        }
+    }
+
+    runMagnetics (ch, nCh, n);
 
     updateTransport (n);
     if (! transportOn) std::fill (wowDelay.begin(), wowDelay.begin() + n, 0.0f);
@@ -224,7 +350,6 @@ void TapeMachine::process (float* const* ch, int nCh, int n) noexcept
     const double v = d.ips * 0.0254;
     for (int i = 0; i < n; ++i)
     {
-        const float on = onRamp.next() * switchGain.next();
         const float gComp = 1.0f / (g0 + (g1 - g0) * (float) (i + 1) / (float) n);
 
         // lived-in dropouts (shared event, slightly different per track)
@@ -279,12 +404,9 @@ void TapeMachine::process (float* const* ch, int nCh, int n) noexcept
             C.delay.push ((float) y);
             const double side = nCh > 1 ? (c == 0 ? 0.5 : -0.5) : 0.0;
             const double rd = (double) centreDelay + pad + (double) wowDelay[(size_t) i] + side * az;
-            const float wet = C.delay.read (rd) * gComp;
-            const float dry = C.dry.process (dryBuf.getSample (c, i));
-            ch[c][i] = dry + on * (wet - dry);
+            ch[c][i] = C.delay.read (rd) * gComp + C.dry.process (dryBuf.getSample (c, i));
         }
     }
-    currentDriveDb = targetDriveDb;
 }
 
 double TapeMachine::measureThd3 (int m, double sr, double levelDbfs)

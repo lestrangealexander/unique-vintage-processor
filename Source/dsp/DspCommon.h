@@ -70,6 +70,13 @@ public:
         }
         return current;
     }
+    /** Advance by n samples without reading them. */
+    void skip (int n) noexcept
+    {
+        if (remaining <= 0 || n <= 0) return;
+        if (n >= remaining) { current = target; remaining = 0; }
+        else { current += delta * (float) n; remaining -= n; }
+    }
     bool isRamping() const noexcept { return remaining > 0; }
     float getCurrent() const noexcept { return current; }
     float getTarget() const noexcept { return target; }

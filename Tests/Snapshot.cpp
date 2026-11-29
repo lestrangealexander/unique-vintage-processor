@@ -225,6 +225,77 @@ int main (int argc, char** argv)
         if (menuZone != nullptr) check (menuZone->getButtonText() == "MENU", "back to MENU with no preset");
     }
 
+    // the ADV box: AMOUNT 8, HARMONICS taken down to 5, EQ on at +1.5 dB
+    if (auto* advBtn = findShowing<uvp::ui::RoundButton> (*ed, [] (uvp::ui::RoundButton& b) { return b.getButtonText() == "ADV"; }))
+    {
+        set (ParamIDs::amount, 8.0f);
+        set (ParamIDs::harmShare, 5.0f / 8.0f);
+        set (ParamIDs::eqOn, 1.0f);
+        set (ParamIDs::eqDb, 1.5f);
+        advBtn->triggerClick();
+        pump (100);
+        shoot ("editor_adv.png", 10);
+        set (ParamIDs::amount, 11.0f);
+        shoot ("editor_adv_amount11.png", 4);
+
+        // TAPE PHASE: a real click on LINEAR selects it
+        auto* phaseSw = findShowing<uvp::ui::SegmentedSwitch> (*ed);
+        check (phaseSw != nullptr, "TAPE PHASE switch shown");
+        if (phaseSw != nullptr)
+        {
+            ed->addToDesktop (0);
+            auto* peer = ed->getPeer();
+            check (peer != nullptr, "test window for the TAPE PHASE click");
+            if (peer != nullptr)
+            {
+                {
+                    auto t0 = juce::Time::currentTimeMillis() + 2000;
+                    for (bool down : { true, false }) // a first click on the new window (macOS takes it to activate the window)
+                        peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, { 500.0f, 560.0f },
+                                                down ? juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier) : juce::ModifierKeys(),
+                                                juce::MouseInputSource::defaultPressure, 0.0f, t0 += 25);
+                    pump (200);
+                }
+                const auto at = ed->getLocalPoint (phaseSw, juce::Point<float> (phaseSw->getWidth() * 0.75f, phaseSw->getHeight() * 0.5f));
+                auto t = juce::Time::currentTimeMillis() + 5000;
+                for (bool down : { true, false })
+                    peer->handleMouseEvent (juce::MouseInputSource::InputSourceType::mouse, at,
+                                            down ? juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier) : juce::ModifierKeys(),
+                                            juce::MouseInputSource::defaultPressure, 0.0f, t += 25);
+                pump (50);
+                check (get (ParamIDs::tapeLinear) > 0.5f && phaseSw->getSelected() == 1, "clicking LINEAR sets TAPE PHASE");
+                shoot ("editor_adv_linear.png", 4);
+            }
+            ed->removeFromDesktop();
+            set (ParamIDs::tapeLinear, 0.0f);
+            pump (50);
+            check (phaseSw->getSelected() == 0, "TAPE PHASE follows the parameter");
+        }
+
+        // the reset arrow puts the ADV settings back, and nothing else
+        set (ParamIDs::suppShare, 1.6f);
+        set (ParamIDs::tapeLinear, 1.0f);
+        if (auto* resetBtn = findShowing<uvp::ui::ResetButton> (*ed))
+        {
+            resetBtn->triggerClick();
+            pump (50);
+            bool allDefault = true;
+            for (const auto* id : { ParamIDs::suppShare, ParamIDs::harmShare, ParamIDs::eqOn, ParamIDs::eqDb, ParamIDs::tapeLinear })
+                allDefault = allDefault && std::abs (proc.apvts.getParameter (id)->getValue() - proc.apvts.getParameter (id)->getDefaultValue()) < 1.0e-6f;
+            check (allDefault, "reset puts every ADV setting back");
+            check (std::abs (get (ParamIDs::amount) - 11.0f) < 0.001f, "reset leaves AMOUNT alone");
+        }
+        else
+            check (false, "found the ADV reset button");
+
+        advBtn->triggerClick();
+        pump (100);
+        for (const auto* id : { ParamIDs::harmShare, ParamIDs::eqOn, ParamIDs::eqDb, ParamIDs::tapeLinear })
+            proc.apvts.getParameter (id)->setValueNotifyingHost (proc.apvts.getParameter (id)->getDefaultValue());
+    }
+    else
+        check (false, "found ADV");
+
     // the look with the low-pass in, ODD, MORE COLOUR and the analyser open
     set (ParamIDs::amount, 4.2f);
     set (ParamIDs::mix, 1.0f);

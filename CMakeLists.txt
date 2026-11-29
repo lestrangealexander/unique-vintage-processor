@@ -5,7 +5,7 @@ if(APPLE)
     set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal binary")
 endif()
 
-project(UniqueVintageProcessor VERSION 0.7.1 LANGUAGES C CXX)
+project(UniqueVintageProcessor VERSION 0.8.0 LANGUAGES C CXX)
 add_compile_definitions(UVP_VERSION_STRING="${PROJECT_VERSION}")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -33,6 +33,7 @@ set(UVP_DSP_SOURCES
     Source/dsp/LinearPhaseSplit.cpp
     Source/dsp/HarmonicStage.cpp
     Source/dsp/TapeMachine.cpp
+    Source/dsp/LinearPhaseEq.cpp
     Source/dsp/VintageEngine.cpp)
 
 if(APPLE)
@@ -121,7 +122,7 @@ if(UVP_BUILD_HARNESS)
     target_sources(UVPStress PRIVATE Tests/Stress.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp
         Source/ui/Theme.cpp Source/ui/Widgets.cpp ${UVP_DSP_SOURCES})
     target_include_directories(UVPStress PRIVATE Source)
-    target_compile_definitions(UVPStress PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(UVPStress PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
     target_link_libraries(UVPStress PRIVATE UVPAssets
         juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 

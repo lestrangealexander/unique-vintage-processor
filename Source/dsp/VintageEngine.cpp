@@ -2,49 +2,125 @@
 #include "VintageEngine.h"
 #include "AutoGainTables.h"
 #include "AutoGainLpfTables.h"
+#include "AutoGainAdvTables.h"
+#include "AutoGainAdvInteraction.h"
+#include "AutoGainAdvLpf.h"
 
 namespace uvp
 {
 
-float VintageEngine::tableCompDb (int mode, float amount, float hpfHz, bool hpfOn, float inputDb) noexcept
+namespace
 {
-    using namespace agc;
-    const auto& T = vintageTable();
-    mode = std::max (0, std::min (2, mode));
-    const float ai = std::max (0.0f, std::min ((float) (kAmountSteps - 1), amount * 2.0f));
-    const float ii = std::max (0.0f, std::min ((float) (kInputSteps - 1), (inputDb + 18.0f) / 6.0f));
-    float hi = 0.0f;
-    if (hpfOn)
+    /** Interpolates a [input][hpf][amount] table: input in 6 dB steps from -18 dB, HPF index 0 = off and
+        1..9 = the knots (log frequency), amount in steps of 0.5. */
+    template <typename Get>
+    float lookupAgc (Get at, float amount, float hpfHz, bool hpfOn, float inputDb) noexcept
     {
-        const float lf = std::log (std::max (20.0f, std::min (15000.0f, hpfHz)));
-        int j = 0;
-        while (j < 7 && lf > std::log (kHpfHz[j + 1])) ++j;
-        const float t = (lf - std::log (kHpfHz[j])) / (std::log (kHpfHz[j + 1]) - std::log (kHpfHz[j]));
-        hi = 1.0f + (float) j + std::max (0.0f, std::min (1.0f, t));
+        using namespace agc;
+        const float ai = std::max (0.0f, std::min ((float) (kAmountSteps - 1), amount * 2.0f));
+        const float ii = std::max (0.0f, std::min ((float) (kInputSteps - 1), (inputDb + 18.0f) / 6.0f));
+        float hi = 0.0f;
+        if (hpfOn)
+        {
+            const float lf = std::log (std::max (20.0f, std::min (15000.0f, hpfHz)));
+            int j = 0;
+            while (j < 7 && lf > std::log (kHpfHz[j + 1])) ++j;
+            const float t = (lf - std::log (kHpfHz[j])) / (std::log (kHpfHz[j + 1]) - std::log (kHpfHz[j]));
+            hi = 1.0f + (float) j + std::max (0.0f, std::min (1.0f, t));
+        }
+        auto lerpA = [&] (int i, int h)
+        {
+            const int a0 = (int) ai, a1 = std::min (kAmountSteps - 1, a0 + 1);
+            const float fa = ai - (float) a0;
+            return at (i, h, a0) + fa * (at (i, h, a1) - at (i, h, a0));
+        };
+        auto lerpH = [&] (int i)
+        {
+            if (! hpfOn) return lerpA (i, 0);
+            const int h0 = std::max (1, std::min (kHpfSteps - 1, (int) hi));
+            const int h1 = std::min (kHpfSteps - 1, h0 + 1);
+            const float fh = std::max (0.0f, std::min (1.0f, hi - (float) h0));
+            return lerpA (i, h0) + fh * (lerpA (i, h1) - lerpA (i, h0));
+        };
+        const int i0 = (int) ii, i1 = std::min (kInputSteps - 1, i0 + 1);
+        const float fi = ii - (float) i0;
+        return lerpH (i0) + fi * (lerpH (i1) - lerpH (i0));
     }
-    auto at = [&] (int i, int h, int a) { return T[mode][i][h][a]; };
-    auto lerpA = [&] (int i, int h)
-    {
-        const int a0 = (int) ai, a1 = std::min (kAmountSteps - 1, a0 + 1);
-        const float fa = ai - (float) a0;
-        return at (i, h, a0) + fa * (at (i, h, a1) - at (i, h, a0));
-    };
-    auto lerpH = [&] (int i)
-    {
-        if (! hpfOn) return lerpA (i, 0);
-        const int h0 = std::max (1, std::min (kHpfSteps - 1, (int) hi));
-        const int h1 = std::min (kHpfSteps - 1, h0 + 1);
-        const float fh = std::max (0.0f, std::min (1.0f, hi - (float) h0));
-        return lerpA (i, h0) + fh * (lerpA (i, h1) - lerpA (i, h0));
-    };
-    const int i0 = (int) ii, i1 = std::min (kInputSteps - 1, i0 + 1);
-    const float fi = ii - (float) i0;
-    return lerpH (i0) + fi * (lerpH (i1) - lerpH (i0));
+} // namespace
+
+float VintageEngine::diagCompDb (int mode, float amount, float hpfHz, bool hpfOn, float inputDb) noexcept
+{
+    const auto& T = agc::vintageTable();
+    mode = std::max (0, std::min (2, mode));
+    return lookupAgc ([&] (int i, int h, int a) { return T[mode][i][h][a]; }, amount, hpfHz, hpfOn, inputDb);
 }
 
-float VintageEngine::vintageCompDb (int mode, float amount, float hpfHz, bool hpfOn, float lpfHz, bool lpfOn, float inputDb) noexcept
+float VintageEngine::suppOnlyCompDb (float amount, float hpfHz, bool hpfOn, float inputDb) noexcept
 {
-    const float full = tableCompDb (mode, amount, hpfHz, hpfOn, inputDb);
+    const auto& T = agc::suppOnlyTable();
+    return lookupAgc ([&] (int i, int h, int a) { return T[i][h][a]; }, amount, hpfHz, hpfOn, inputDb);
+}
+
+float VintageEngine::harmOnlyCompDb (int mode, float amount, float hpfHz, bool hpfOn, float inputDb) noexcept
+{
+    const auto& T = agc::harmOnlyTable();
+    mode = std::max (0, std::min (2, mode));
+    return lookupAgc ([&] (int i, int h, int a) { return T[mode][i][h][a]; }, amount, hpfHz, hpfOn, inputDb);
+}
+
+float VintageEngine::interactionDb (int mode, float supp, float harm, float hpfHz, bool hpfOn, float inputDb) noexcept
+{
+    // measured on a coarse SUPPRESSION x HARMONICS grid: what running both changes beyond each alone
+    using namespace agc;
+    const auto& T = interactionTable();
+    mode = std::max (0, std::min (2, mode));
+    auto gridPos = [] (float a, int& i0, float& f)
+    {
+        a = std::max (0.0f, std::min (kAdvGrid[kAdvGridSteps - 1], a));
+        i0 = 0;
+        while (i0 < kAdvGridSteps - 2 && a > kAdvGrid[i0 + 1]) ++i0;
+        f = (a - kAdvGrid[i0]) / (kAdvGrid[i0 + 1] - kAdvGrid[i0]);
+    };
+    int s0, h0; float fs_, fh;
+    gridPos (supp, s0, fs_);
+    gridPos (harm, h0, fh);
+    float acc = 0.0f;
+    for (int ds = 0; ds < 2; ++ds)
+        for (int dh = 0; dh < 2; ++dh)
+        {
+            const float w = (ds ? fs_ : 1.0f - fs_) * (dh ? fh : 1.0f - fh);
+            if (w <= 0.0f) continue;
+            const int si = s0 + ds, hi = h0 + dh;
+            // reuse the [input][hpf][amount] interpolation with the grid cell as the "amount" axis
+            acc += w * lookupAgc ([&] (int i, int h, int) { return T[mode][i][h][si][hi]; }, 0.0f, hpfHz, hpfOn, inputDb);
+        }
+    return acc;
+}
+
+float VintageEngine::tableCompDb (int mode, float supp, float harm, float hpfHz, bool hpfOn, float inputDb) noexcept
+{
+    // SUPPRESSION and HARMONICS together (the original table) when they are equal, which is
+    // always the case unless ADV sets them apart. Otherwise each one's own compensation plus their
+    // measured interaction, nudged so it meets the original table exactly along the diagonal.
+    if (supp == harm)
+        return diagCompDb (mode, supp, hpfHz, hpfOn, inputDb);
+    const float m = std::min (supp, harm);
+    if (advBothRule == 1) // test: the first model (interaction taken from the table at min(S, H))
+    {
+        const float both = diagCompDb (mode, m, hpfHz, hpfOn, inputDb)
+                           - suppOnlyCompDb (m, hpfHz, hpfOn, inputDb) - harmOnlyCompDb (mode, m, hpfHz, hpfOn, inputDb);
+        return suppOnlyCompDb (supp, hpfHz, hpfOn, inputDb) + harmOnlyCompDb (mode, harm, hpfHz, hpfOn, inputDb) + both;
+    }
+    const float diagExact = diagCompDb (mode, m, hpfHz, hpfOn, inputDb)
+                            - suppOnlyCompDb (m, hpfHz, hpfOn, inputDb) - harmOnlyCompDb (mode, m, hpfHz, hpfOn, inputDb);
+    const float diagGrid = interactionDb (mode, m, m, hpfHz, hpfOn, inputDb);
+    return suppOnlyCompDb (supp, hpfHz, hpfOn, inputDb) + harmOnlyCompDb (mode, harm, hpfHz, hpfOn, inputDb)
+           + interactionDb (mode, supp, harm, hpfHz, hpfOn, inputDb) + (diagExact - diagGrid);
+}
+
+float VintageEngine::vintageCompDb (int mode, float supp, float harm, float hpfHz, bool hpfOn, float lpfHz, bool lpfOn, float inputDb) noexcept
+{
+    const float full = tableCompDb (mode, supp, harm, hpfHz, hpfOn, inputDb);
     if (! lpfOn) return full;
     const float edge = std::max (lpfHz, hpfOn ? hpfHz : 20.0f);
     if (edge >= 20000.0f) return full;
@@ -52,14 +128,14 @@ float VintageEngine::vintageCompDb (int mode, float amount, float hpfHz, bool hp
     if (edge > topKnot)
     {
         // above the last calibrated low-pass point, ease from its value to the open-band value at 20 kHz
-        const float atKnot = bandCompDb (mode, amount, hpfHz, hpfOn, topKnot, inputDb, full);
+        const float atKnot = bandCompDb (mode, supp, harm, hpfHz, hpfOn, topKnot, inputDb, full);
         const float t = std::log (edge / topKnot) / std::log (20000.0f / topKnot);
         return atKnot + t * (full - atKnot);
     }
-    return bandCompDb (mode, amount, hpfHz, hpfOn, edge, inputDb, full);
+    return bandCompDb (mode, supp, harm, hpfHz, hpfOn, edge, inputDb, full);
 }
 
-float VintageEngine::bandCompDb (int mode, float amount, float hpfHz, bool hpfOn, float edge, float inputDb, float full) noexcept
+float VintageEngine::bandCompDb (int mode, float supp, float harm, float hpfHz, bool hpfOn, float edge, float inputDb, float full) noexcept
 {
     // The tables were calibrated with the band open to the top. With the low-pass edge in, take away
     // what the part above it contributed, treating the loudness changes of the two parts as adding
@@ -68,72 +144,100 @@ float VintageEngine::bandCompDb (int mode, float amount, float hpfHz, bool hpfOn
     auto toR = [] (float compDb) { return std::pow (10.0f, -0.1f * compDb); };
     float rAbove;
     if (edge <= agc::kHpfHz[8])
-        rAbove = toR (tableCompDb (mode, amount, edge, true, inputDb));
+        rAbove = toR (tableCompDb (mode, supp, harm, edge, true, inputDb));
     else
     {
         const float t = std::log (edge / agc::kHpfHz[8]) / std::log (20000.0f / agc::kHpfHz[8]);
-        const float r15 = toR (tableCompDb (mode, amount, agc::kHpfHz[8], true, inputDb));
+        const float r15 = toR (tableCompDb (mode, supp, harm, agc::kHpfHz[8], true, inputDb));
         rAbove = r15 + t * (1.0f - r15);
     }
     const float rBand = std::max (0.05f, 1.0f + toR (full) - rAbove);
     const float model = -10.0f * std::log10 (rBand);
-    return useLpfResidual ? model + lpfResidualDb (mode, amount, hpfHz, hpfOn, edge, inputDb) : model;
+    return useLpfResidual ? model + advLpfResidualDb (mode, supp, harm, hpfHz, hpfOn, edge, inputDb) : model;
 }
+
+namespace
+{
+    /** Interpolates a low-pass residual table [input][hpf][lpf knot][amount knot]. */
+    template <typename Get>
+    float lookupLpfResidual (Get at, const float* amountKnots, int numAmounts, float amount, float hpfHz, bool hpfOn, float lpfHz, float inputDb) noexcept
+    {
+        using namespace agc;
+        const float ii = std::max (0.0f, std::min ((float) (kInputSteps - 1), (inputDb + 18.0f) / 6.0f));
+        const int i0 = (int) ii, i1 = std::min (kInputSteps - 1, i0 + 1);
+        const float fi = ii - (float) i0;
+
+        int h0 = 0, h1 = 0;
+        float fh = 0.0f;
+        if (hpfOn)
+        {
+            const float lf = std::log (std::max (kHpfHz[0], std::min (kHpfHz[8], hpfHz)));
+            int j = 0;
+            while (j < 7 && lf > std::log (kHpfHz[j + 1])) ++j;
+            h0 = 1 + j;
+            h1 = 2 + j;
+            fh = std::max (0.0f, std::min (1.0f, (lf - std::log (kHpfHz[j])) / (std::log (kHpfHz[j + 1]) - std::log (kHpfHz[j]))));
+        }
+
+        // low-pass knots in log frequency; above the last one the correction fades out by 20 kHz
+        int l0 = 0, l1 = 0;
+        float fl = 0.0f, fade = 1.0f;
+        const float lf = std::log (std::max (kLpfHz[0], lpfHz));
+        if (lpfHz >= kLpfHz[kLpfSteps - 1])
+        {
+            l0 = l1 = kLpfSteps - 1;
+            fade = 1.0f - std::max (0.0f, std::min (1.0f, std::log (lpfHz / kLpfHz[kLpfSteps - 1]) / std::log (20000.0f / kLpfHz[kLpfSteps - 1])));
+        }
+        else
+        {
+            int j = 0;
+            while (j < kLpfSteps - 2 && lf > std::log (kLpfHz[j + 1])) ++j;
+            l0 = j;
+            l1 = j + 1;
+            fl = std::max (0.0f, std::min (1.0f, (lf - std::log (kLpfHz[j])) / (std::log (kLpfHz[j + 1]) - std::log (kLpfHz[j]))));
+        }
+
+        int a0 = 0;
+        while (a0 < numAmounts - 2 && amount > amountKnots[a0 + 1]) ++a0;
+        const int a1 = a0 + 1;
+        const float fa = std::max (0.0f, std::min (1.0f, (amount - amountKnots[a0]) / (amountKnots[a1] - amountKnots[a0])));
+
+        auto atA = [&] (int i, int h, int l) { return at (i, h, l, a0) + fa * (at (i, h, l, a1) - at (i, h, l, a0)); };
+        auto atL = [&] (int i, int h) { return atA (i, h, l0) + fl * (atA (i, h, l1) - atA (i, h, l0)); };
+        auto atH = [&] (int i) { return atL (i, h0) + fh * (atL (i, h1) - atL (i, h0)); };
+        return fade * (atH (i0) + fi * (atH (i1) - atH (i0)));
+    }
+} // namespace
 
 float VintageEngine::lpfResidualDb (int mode, float amount, float hpfHz, bool hpfOn, float lpfHz, float inputDb) noexcept
 {
-    // what the model above misses (strong saturation of a narrow band), measured offline per knot
+    // what the power-additive model misses (strong saturation of a narrow band), measured offline per knot
     using namespace agc;
     const auto& T = lpfResidualTable();
     mode = std::max (0, std::min (2, mode));
+    return lookupLpfResidual ([&] (int i, int h, int l, int a) { return T[mode][i][h][l][a]; },
+                              kLpfAmounts, kLpfAmountSteps, amount, hpfHz, hpfOn, lpfHz, inputDb);
+}
 
-    const float ii = std::max (0.0f, std::min ((float) (kInputSteps - 1), (inputDb + 18.0f) / 6.0f));
-    const int i0 = (int) ii, i1 = std::min (kInputSteps - 1, i0 + 1);
-    const float fi = ii - (float) i0;
-
-    int h0 = 0, h1 = 0;
-    float fh = 0.0f;
-    if (hpfOn)
+float VintageEngine::advLpfResidualDb (int mode, float supp, float harm, float hpfHz, bool hpfOn, float lpfHz, float inputDb) noexcept
+{
+    // SUPPRESSION and HARMONICS apart: each one's own residual plus the shared part, taken where the
+    // two would be equal (so it meets the original residual exactly along the diagonal)
+    using namespace agc;
+    if (supp == harm || (advLpfRule != 0 && advLpfRule < 4))
     {
-        const float lf = std::log (std::max (kHpfHz[0], std::min (kHpfHz[8], hpfHz)));
-        int j = 0;
-        while (j < 7 && lf > std::log (kHpfHz[j + 1])) ++j;
-        h0 = 1 + j;
-        h1 = 2 + j;
-        fh = std::max (0.0f, std::min (1.0f, (lf - std::log (kHpfHz[j])) / (std::log (kHpfHz[j + 1]) - std::log (kHpfHz[j]))));
+        const float a = advLpfRule == 1 ? std::max (supp, harm) : advLpfRule == 2 ? 0.5f * (supp + harm) : advLpfRule == 3 ? harm : supp;
+        return lpfResidualDb (mode, a, hpfHz, hpfOn, lpfHz, inputDb);
     }
-
-    // low-pass knots in log frequency; above the last one the correction fades out by 20 kHz
-    int l0 = 0, l1 = 0;
-    float fl = 0.0f, fade = 1.0f;
-    const float lf = std::log (std::max (kLpfHz[0], lpfHz));
-    if (lpfHz >= kLpfHz[kLpfSteps - 1])
-    {
-        l0 = l1 = kLpfSteps - 1;
-        fade = 1.0f - std::max (0.0f, std::min (1.0f, std::log (lpfHz / kLpfHz[kLpfSteps - 1]) / std::log (20000.0f / kLpfHz[kLpfSteps - 1])));
-    }
-    else
-    {
-        int j = 0;
-        while (j < kLpfSteps - 2 && lf > std::log (kLpfHz[j + 1])) ++j;
-        l0 = j;
-        l1 = j + 1;
-        fl = std::max (0.0f, std::min (1.0f, (lf - std::log (kLpfHz[j])) / (std::log (kLpfHz[j + 1]) - std::log (kLpfHz[j]))));
-    }
-
-    int a0 = 0;
-    while (a0 < kLpfAmountSteps - 2 && amount > kLpfAmounts[a0 + 1]) ++a0;
-    const int a1 = a0 + 1;
-    const float fa = std::max (0.0f, std::min (1.0f, (amount - kLpfAmounts[a0]) / (kLpfAmounts[a1] - kLpfAmounts[a0])));
-
-    auto at = [&] (int i, int h, int l)
-    {
-        const auto& row = T[mode][i][h][l];
-        return row[a0] + fa * (row[a1] - row[a0]);
-    };
-    auto atL = [&] (int i, int h) { return at (i, h, l0) + fl * (at (i, h, l1) - at (i, h, l0)); };
-    auto atH = [&] (int i) { return atL (i, h0) + fh * (atL (i, h1) - atL (i, h0)); };
-    return fade * (atH (i0) + fi * (atH (i1) - atH (i0)));
+    mode = std::max (0, std::min (2, mode));
+    const auto& TS = suppOnlyLpfResidualTable();
+    const auto& TH = harmOnlyLpfResidualTable();
+    auto rS = [&] (float a) { return lookupLpfResidual ([&] (int i, int h, int l, int k) { return TS[i][h][l][k]; },
+                                                        kLpfAmounts, kAdvLpfAmountSteps, a, hpfHz, hpfOn, lpfHz, inputDb); };
+    auto rH = [&] (float a) { return lookupLpfResidual ([&] (int i, int h, int l, int k) { return TH[mode][i][h][l][k]; },
+                                                        kLpfAmounts, kAdvLpfAmountSteps, a, hpfHz, hpfOn, lpfHz, inputDb); };
+    const float m = advLpfRule == 4 ? std::max (supp, harm) : advLpfRule == 5 ? 0.5f * (supp + harm) : std::min (supp, harm);
+    return rS (supp) + rH (harm) + (lpfResidualDb (mode, m, hpfHz, hpfOn, lpfHz, inputDb) - rS (m) - rH (m));
 }
 
 float VintageEngine::tapeCompDb (int model, float driveDb) noexcept
@@ -149,10 +253,10 @@ float VintageEngine::tapeCompDb (int model, float driveDb) noexcept
 void VintageEngine::pushParamsToModules() noexcept
 {
     const auto& p = params;
-    suppressor.setParams ({ p.amount, p.q, p.hpfHz, p.hpfOn, p.lpfHz, p.lpfOn });
+    suppressor.setParams ({ p.suppAmount(), p.q, p.hpfHz, p.hpfOn, p.lpfHz, p.lpfOn });
     split.setBand (p.hpfHz, p.hpfOn, p.lpfHz, p.lpfOn);
     harmonics.setOversampling (p.osIndex);
-    harmonics.setParams (p.amount, (HarmonicStage::Mode) std::max (0, std::min (2, p.mode)));
+    harmonics.setParams (p.harmAmount(), (HarmonicStage::Mode) std::max (0, std::min (2, p.mode)));
     tape.setOversampling (p.osIndex);
     tape.setParams (p.tapeOn && ! p.delta, p.tapeModel, p.tapeDriveDb);
     tape.setTransportEnabled (p.tapeTransport);
@@ -164,8 +268,10 @@ float VintageEngine::compTarget() const noexcept
 {
     const auto& p = params;
     if (! p.autoGain) return 1.0f;
-    return dbToGain (-p.inputDb + vintageCompDb (p.mode, p.amount, p.hpfHz, p.hpfOn, p.lpfHz, p.lpfOn, p.inputDb));
+    return dbToGain (-p.inputDb + vintageCompDb (p.mode, p.suppAmount(), p.harmAmount(), p.hpfHz, p.hpfOn, p.lpfHz, p.lpfOn, p.inputDb));
 }
+
+float VintageEngine::bandGainTarget() const noexcept { return params.eqOn ? dbToGain (params.eqDb) : 1.0f; }
 
 float VintageEngine::tapeMakeupTarget() const noexcept
 {
@@ -185,9 +291,15 @@ void VintageEngine::prepare (double sampleRate, int maxBlockSize, int numChannel
     split.prepare (fs, numCh);
     harmonics.prepare (fs, numCh, maxBlock);
     tape.prepare (fs, numCh, maxBlock);
+    tape.setLinear (params.tapeLinear);
+    tapeLinearNow = params.tapeLinear;
+    phaseState = 0;
+    phaseHold = 0;
+    phaseFade.reset (fs, 0.01, 1.0f);
 
     vintageLatency = suppressor.getLatencySamples() + split.getLatencySamples() + harmonics.getLatencySamples();
-    totalLatency = vintageLatency + tape.getLatencySamples();
+    const int latency = vintageLatency + tape.getLatencySamples();
+    totalLatency.store (latency);
 
     dryIn.setSize (numCh, maxBlock, false, false, true);
     restBuf.setSize (numCh, maxBlock, false, false, true);
@@ -198,13 +310,14 @@ void VintageEngine::prepare (double sampleRate, int maxBlockSize, int numChannel
         restAlign[(size_t) c].setDelay (harmonics.getLatencySamples());
         dryForDelta[(size_t) c].prepare (vintageLatency + 4);
         dryForDelta[(size_t) c].setDelay (vintageLatency);
-        dryForBypass[(size_t) c].prepare (totalLatency + 4);
-        dryForBypass[(size_t) c].setDelay (totalLatency);
+        dryForBypass[(size_t) c].prepare (vintageLatency + tape.getMaxLatencySamples() + 4);
+        dryForBypass[(size_t) c].setDelay (latency);
     }
     inGain.reset (fs, 0.02, dbToGain (params.inputDb));
     outGain.reset (fs, 0.02, dbToGain (params.outputDb));
     mixRamp.reset (fs, 0.02, mixTarget());
     compRamp.reset (fs, 0.05, compTarget());
+    bandGain.reset (fs, 0.03, bandGainTarget());
     deltaRamp.reset (fs, 0.02, params.delta ? 1.0f : 0.0f);
     deltaMixRamp.reset (fs, 0.02, params.delta ? 1.0f : 0.0f);
     bypassRamp.reset (fs, 0.02, params.bypass ? 1.0f : 0.0f);
@@ -262,6 +375,23 @@ void VintageEngine::process (float* const* ch, int nChIn, int n) noexcept
         return;
     }
 
+    // ---- TAPE PHASE changes the latency: fade out, switch, hold while the new path fills, fade in
+    if (params.tapeLinear != tapeLinearNow && phaseState == 0)
+    {
+        phaseState = 1;
+        phaseFade.setTarget (0.0f);
+    }
+    if (phaseState == 1 && ! phaseFade.isRamping())
+    {
+        tapeLinearNow = params.tapeLinear;
+        tape.setLinear (tapeLinearNow);
+        const int latency = vintageLatency + tape.getLatencySamples();
+        for (auto& d : dryForBypass) d.setDelay (latency);
+        totalLatency.store (latency);
+        phaseHold = tape.getLatencySamples() + (int) (0.05 * fs);
+        phaseState = 2;
+    }
+
     // ---- parameters into the modules and the gain ramps
     pushParamsToModules();
     inGain.setTarget (dbToGain (params.inputDb));
@@ -271,6 +401,7 @@ void VintageEngine::process (float* const* ch, int nChIn, int n) noexcept
     deltaMixRamp.setTarget (params.delta ? 1.0f : 0.0f);
     bypassRamp.setTarget (params.bypass ? 1.0f : 0.0f);
     compRamp.setTarget (compTarget());
+    bandGain.setTarget (bandGainTarget());
     tapeMakeup.setTarget (tapeMakeupTarget());
 
     // ---- 1. keep the untouched input, apply INPUT
@@ -298,9 +429,10 @@ void VintageEngine::process (float* const* ch, int nChIn, int n) noexcept
     {
         const float cg = compRamp.next();
         const float dl = deltaRamp.next();
+        const float bg = bandGain.next(); // ADV EQ: boost / cut of the processed band, outside auto gain
         for (int c = 0; c < nCh; ++c)
         {
-            const float wet = (restAlign[(size_t) c].process (rest[c][i]) + band[c][i]) * cg;
+            const float wet = (restAlign[(size_t) c].process (rest[c][i]) + band[c][i] * bg) * cg;
             ch[c][i] = wet - dl * dryForDelta[(size_t) c].process (dryIn.getSample (c, i));
         }
     }
@@ -332,6 +464,20 @@ void VintageEngine::process (float* const* ch, int nChIn, int n) noexcept
         outRing[(size_t) outRingPos] = s;
         inRing[(size_t) outRingPos] = drySum / (float) nCh;
         if (++outRingPos == outN) outRingPos = 0;
+    }
+
+    if (phaseState != 0 || phaseFade.isRamping())
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = phaseFade.next();
+            for (int c = 0; c < nCh; ++c) ch[c][i] *= g;
+        }
+        if (phaseState == 2 && (phaseHold -= n) <= 0)
+        {
+            phaseState = params.tapeLinear != tapeLinearNow ? 1 : 0; // switched back meanwhile: go again
+            if (phaseState == 0) phaseFade.setTarget (1.0f);
+        }
     }
 
     samplesSinceDisplay += n;

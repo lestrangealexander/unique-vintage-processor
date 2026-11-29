@@ -7,6 +7,10 @@
 #include "dsp/VintageEngine.h"
 #include "dsp/AutoGainTables.h"
 #include "dsp/AutoGainLpf.h"
+#include "dsp/AutoGainAdvTables.h"
+#include "dsp/AutoGainAdvInteraction.h"
+#include "dsp/AutoGainAdvLpf.h"
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -637,6 +641,165 @@ int cmdCalibrateLpf (const juce::String& headerPath)
     return 0;
 }
 
+int cmdLatency()
+{
+    // Does the delay the plug-in reports match the real delay, at every rate / oversampling / tape setting?
+    // Quiet noise in; averaged cross-spectrum H = Sxy/Sxx after removing the reported latency. The residual
+    // delay (samples) at 1 kHz (untouched part) and 8 kHz (processed band) should be 0. coh = coherence
+    // (1 = the output there is a clean, linear copy of the input).
+    const bool quick = std::getenv ("UVP_QUICK") != nullptr;
+    std::printf ("rate     OS  amount tape | latency | 1 kHz: delay  coh  |  8 kHz: delay  coh\n");
+    double worst = 0.0, worstLin = 0.0;
+    for (double fs : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+        for (int os : { 0, 2, 4 })
+            for (float amount : { 0.0f, 4.2f })
+                for (int tape = 0; tape < 3; ++tape)   // off, on, on + LINEAR
+                {
+                    if (quick && (os == 4 || tape == 1)) continue;
+                    const int rateMul = (int) std::lround (fs / 48000.0) < 1 ? 1 : (int) std::lround (fs / 48000.0);
+                    const size_t seg = (size_t) 16384 * (size_t) std::max (1, rateMul), hop = seg / 2, nSeg = 12;
+                    const size_t total = hop * (nSeg + 1) + seg * 3;
+                    Sig in (total);
+                    juce::Random rng (7);
+                    for (size_t i = 0; i < total; ++i) { in.l[i] = 0.03f * (rng.nextFloat() * 2.0f - 1.0f); in.r[i] = in.l[i]; }
+                    EngineParams p;
+                    p.amount = amount; p.osIndex = os; p.autoGain = false;
+                    p.tapeOn = tape >= 1; p.tapeModel = 1; p.tapeTransport = false; p.tapeLinear = tape == 2;
+                    VintageEngine e;
+                    e.setParams (p);
+                    e.prepare (fs, 512, 2);
+                    e.setParams (p);
+                    const int lat = e.getLatencySamples();
+                    Sig out = in;
+                    for (size_t pos = 0; pos < total; pos += 512)
+                    {
+                        float* ch[2] = { out.l.data() + pos, out.r.data() + pos };
+                        e.process (ch, 2, (int) std::min<size_t> (512, total - pos));
+                    }
+                    int order = 0; while (((size_t) 1 << order) < seg) ++order;
+                    juce::dsp::FFT fft (order);
+                    const size_t nb = seg / 2 + 1;
+                    std::vector<std::complex<double>> sxy (nb);
+                    std::vector<double> sxx (nb), syy (nb);
+                    std::vector<float> bx (2 * seg), by (2 * seg);
+                    for (size_t k = 0; k < nSeg; ++k)
+                    {
+                        const size_t st = seg + k * hop;
+                        for (size_t i = 0; i < seg; ++i)
+                        {
+                            const double w = 0.5 - 0.5 * std::cos (kTwoPi * (double) i / (double) seg);
+                            bx[i] = (float) (w * in.l[st + i]);
+                            by[i] = (float) (w * out.l[st + i + (size_t) lat]);
+                        }
+                        std::fill (bx.begin() + (long) seg, bx.end(), 0.0f);
+                        std::fill (by.begin() + (long) seg, by.end(), 0.0f);
+                        fft.performRealOnlyForwardTransform (bx.data());
+                        fft.performRealOnlyForwardTransform (by.data());
+                        for (size_t b = 0; b < nb; ++b)
+                        {
+                            const std::complex<double> X (bx[2 * b], bx[2 * b + 1]), Y (by[2 * b], by[2 * b + 1]);
+                            sxy[b] += Y * std::conj (X);
+                            sxx[b] += std::norm (X);
+                            syy[b] += std::norm (Y);
+                        }
+                    }
+                    auto at = [&] (double f, double& coh)
+                    {
+                        const size_t b0 = (size_t) std::lround (f * (double) seg / fs);
+                        std::complex<double> cxy (0, 0); double cx = 0, cy = 0;
+                        for (size_t b = b0 - 3; b <= b0 + 3; ++b) { cxy += sxy[b]; cx += sxx[b]; cy += syy[b]; }
+                        coh = std::norm (cxy) / (cx * cy);
+                        return -std::arg (cxy) / (kTwoPi * f / fs);
+                    };
+                    double c1 = 0, c8 = 0;
+                    const double r1 = at (1000.0, c1), r8 = at (8000.0, c8);
+                    if (! tape && c1 > 0.9) worst = std::max (worst, std::abs (r1));
+                    if (! tape && c8 > 0.9) worst = std::max (worst, std::abs (r8));
+                    if (tape == 2 && c1 > 0.9) worstLin = std::max (worstLin, std::abs (r1));
+                    if (tape == 2 && c8 > 0.9) worstLin = std::max (worstLin, std::abs (r8));
+                    std::printf ("%6.0f  %3dx  %4.1f  %-4s | %6d  | %+8.3f  %.3f  |  %+8.3f  %.3f\n",
+                                 fs, 1 << os, amount, tape == 2 ? "lin" : tape ? "on" : "off", lat, r1, c1, r8, c8);
+                }
+    std::printf ("worst residual where the output is coherent (> 0.9), tape off: %.3f samples, tape LINEAR: %.3f samples\n", worst, worstLin);
+    return 0;
+}
+
+int cmdPhase()
+{
+    // How far the plug-in's phase is from a pure delay (its latency), per frequency, at a quiet level
+    // where it behaves almost linearly. Noise in, H = Sxy / Sxx averaged over 64k-sample segments.
+    const size_t seg = 65536, nSeg = 6, total = seg * (nSeg + 1);
+    Sig in (total);
+    juce::Random rng (4);
+    for (size_t i = 0; i < total; ++i) { in.l[i] = 0.03f * (rng.nextFloat() * 2.0f - 1.0f); in.r[i] = in.l[i]; }
+    struct Cfg { const char* name; int mode; float amount; bool tape; int model; float drive; bool mixHalf; bool lin = false; };
+    const bool lowAmounts = std::getenv ("UVP_LOWAMT") != nullptr;
+    const Cfg lowCfgs[] = { { "ODD 0.5", 1, 0.5f, false, 0, 0.0f, false }, { "ODD 1.5", 1, 1.5f, false, 0, 0.0f, false },
+                            { "ODD 3", 1, 3.0f, false, 0, 0.0f, false }, { "EVEN 0.12", 0, 0.12f, false, 0, 0.0f, false } };
+    const Cfg cfgs[] = { { "EVEN 4.2, MORE COLOUR off", 0, 4.2f, false, 0, 0.0f, false },
+                         { "HECTIC 11, MORE COLOUR off", 2, 11.0f, false, 0, 0.0f, false },
+                         { "EVEN 4.2 + TAPE SILK", 0, 4.2f, true, 0, 0.0f, false },
+                         { "EVEN 4.2 + TAPE SOLID", 0, 4.2f, true, 1, 0.0f, false },
+                         { "EVEN 4.2 + TAPE HOME", 0, 4.2f, true, 2, 0.0f, false },
+                         { "EVEN 4.2 + TAPE GARAGE", 0, 4.2f, true, 3, 0.0f, false },
+                         { "EVEN 4.2 + TAPE CASSETTE", 0, 4.2f, true, 4, 0.0f, false },
+                         { "EVEN 4.2 + SILK LINEAR", 0, 4.2f, true, 0, 0.0f, false, true },
+                         { "EVEN 4.2 + SOLID LINEAR", 0, 4.2f, true, 1, 0.0f, false, true },
+                         { "EVEN 4.2 + HOME LINEAR", 0, 4.2f, true, 2, 0.0f, false, true },
+                         { "EVEN 4.2 + GARAGE LINEAR", 0, 4.2f, true, 3, 0.0f, false, true },
+                         { "EVEN 4.2 + CASSETTE LINEAR", 0, 4.2f, true, 4, 0.0f, false, true },
+                         { "SOLID LINEAR, drive +6", 0, 0.0f, true, 1, 6.0f, false, true } };
+    const double freqs[] = { 30, 60, 100, 200, 500, 1000, 2000, 4000, 6000, 8000, 12000, 16000 };
+    std::printf ("phase away from a pure delay (degrees) / level (dB), quiet noise, wow & flutter frozen\n%-28s", "");
+    for (double f : freqs) std::printf (" %6.0f", f);
+    std::printf ("\n");
+    juce::dsp::FFT fft (16);
+    std::vector<Cfg> list (std::begin (cfgs), std::end (cfgs));
+    if (lowAmounts) list.assign (std::begin (lowCfgs), std::end (lowCfgs));
+    for (const auto& c : list)
+    {
+        EngineParams p;
+        p.mode = c.mode; p.amount = c.amount; p.osIndex = 2; p.autoGain = false;
+        p.tapeOn = c.tape; p.tapeModel = c.model; p.tapeDriveDb = c.drive; p.tapeTransport = false; p.tapeLinear = c.lin;
+        int lat = 0;
+        const Sig out = runEngine (in, p, 512, &lat);
+        std::vector<std::complex<double>> sxy (seg / 2 + 1), sxx (seg / 2 + 1);
+        std::vector<float> bx (2 * seg), by (2 * seg);
+        for (size_t k = 1; k <= nSeg; ++k)
+        {
+            const size_t st = k * seg - seg / 2;
+            for (size_t i = 0; i < seg; ++i)
+            {
+                const double w = 0.5 - 0.5 * std::cos (kTwoPi * (double) i / (double) seg);
+                bx[i] = (float) (w * in.l[st + i]);
+                by[i] = (float) (w * out.l[st + i + (size_t) lat]);
+            }
+            std::fill (bx.begin() + (long) seg, bx.end(), 0.0f);
+            std::fill (by.begin() + (long) seg, by.end(), 0.0f);
+            fft.performRealOnlyForwardTransform (bx.data());
+            fft.performRealOnlyForwardTransform (by.data());
+            for (size_t b = 0; b <= seg / 2; ++b)
+            {
+                const std::complex<double> X (bx[2 * b], bx[2 * b + 1]), Y (by[2 * b], by[2 * b + 1]);
+                sxy[b] += Y * std::conj (X);
+                sxx[b] += X * std::conj (X);
+            }
+        }
+        std::printf ("%-28s", c.name);
+        std::string mags;
+        for (double f : freqs)
+        {
+            const size_t b = (size_t) std::lround (f * (double) seg / kFs);
+            std::complex<double> h (0.0, 0.0);
+            for (size_t j = b - 2; j <= b + 2; ++j) h += sxy[j] / sxx[j];
+            std::printf (" %+6.1f", std::arg (h) * 180.0 / juce::MathConstants<double>::pi);
+            char t[16]; std::snprintf (t, sizeof t, " %+6.1f", 20.0 * std::log10 (std::abs (h) / 5.0)); mags += t;
+        }
+        std::printf ("   (latency %d)\n%-28s%s\n", lat, "", mags.c_str());
+    }
+    return 0;
+}
+
 int cmdMix()
 {
     // MIX blends the whole processed signal (vintage + tape + OUTPUT) with the untouched input
@@ -703,6 +866,310 @@ int cmdAgLpfExtreme()
                 std::printf ("\n");
             }
     std::printf ("worst |error| %.2f dB\n", worst);
+    return 0;
+}
+
+// Loudness compensation the vintage section needs (dB) for one setting, measured like the original
+// calibration (same programme, 2x), but with auto gain off so no table is involved.
+float measureCompDb (const Sig& ref, EngineParams p)
+{
+    p.autoGain = false;
+    p.osIndex = 1;
+    int lat = 0;
+    const Sig o = runEngine (ref, p, 512, &lat);
+    Sig al (ref.size());
+    for (size_t i = 0; i + (size_t) lat < o.size(); ++i) { al.l[i] = o.l[i + (size_t) lat]; al.r[i] = o.r[i + (size_t) lat]; }
+    const double c = kLoudness (ref, (size_t) kFs / 2) - kLoudness (al, (size_t) kFs / 2) + p.inputDb;
+    return juce::jlimit (-24.0f, 24.0f, (float) c);
+}
+
+int cmdCalibrateAdv (const juce::String& headerPath)
+{
+    using namespace agc;
+    const Sig ref = brightMix ((size_t) (kFs * 2.5), 3);
+    auto setting = [] (int mode, int ii, int h, float a, float suppShare, float harmShare)
+    {
+        EngineParams p;
+        p.mode = mode; p.amount = a; p.suppShare = suppShare; p.harmShare = harmShare;
+        p.inputDb = -18.0f + 6.0f * (float) ii;
+        p.hpfOn = h > 0;
+        p.hpfHz = h > 0 ? kHpfHz[h - 1] : 4000.0f;
+        return p;
+    };
+    // the method against the existing (combined) table
+    std::printf ("check against the combined table (measured / table, dB):\n");
+    for (const auto& [mode, ii, h, a] : { std::tuple<int, int, int, float> { 0, 3, 7, 4.0f }, { 1, 3, 7, 8.0f }, { 2, 4, 7, 11.0f }, { 0, 1, 5, 6.0f } })
+        std::printf ("  mode %d in %+3.0f hpf %5.0f amount %4.1f: %+6.2f / %+6.2f\n", mode, -18.0 + 6.0 * ii, kHpfHz[h - 1], a,
+                     measureCompDb (ref, setting (mode, ii, h, a, 1.0f, 1.0f)), VintageEngine::diagCompDbForTest (mode, a, kHpfHz[h - 1], true, -18.0f + 6.0f * (float) ii));
+    std::fflush (stdout);
+
+    static float supp[kInputSteps][kHpfSteps][kAmountSteps];
+    static float harm[3][kInputSteps][kHpfSteps][kAmountSteps];
+    std::vector<std::thread> workers;
+    for (int job = 0; job < 4; ++job)
+        workers.emplace_back ([job, &ref, &setting]
+        {
+            for (int ii = 0; ii < kInputSteps; ++ii)
+                for (int h = 0; h < kHpfSteps; ++h)
+                    for (int a = 0; a < kAmountSteps; ++a)
+                    {
+                        const float amt = 0.5f * (float) a;
+                        if (job == 3)
+                            supp[ii][h][a] = a == 0 ? 0.0f : measureCompDb (ref, setting (0, ii, h, amt, 1.0f, 0.0f));
+                        else
+                            harm[job][ii][h][a] = a == 0 ? 0.0f : measureCompDb (ref, setting (job, ii, h, amt, 0.0f, 1.0f));
+                    }
+            std::printf ("%s done\n", job == 3 ? "suppression" : (juce::String ("harmonics mode ") + juce::String (job)).toRawUTF8());
+            std::fflush (stdout);
+        });
+    for (auto& w : workers) w.join();
+
+    auto row = [] (const float* v)
+    {
+        std::string r = "{ ";
+        for (int a = 0; a < kAmountSteps; ++a) r += juce::String (v[a], 2).toStdString() + "f" + (a + 1 < kAmountSteps ? ", " : "");
+        return r + " }";
+    };
+    std::string out = "// Unique Vintage Processor — auto gain for ADV (generated by UVPHarness calibrateadv)\n"
+                      "// Compensation (dB) with only SUPPRESSION running and with only HARMONICS running, on the same\n"
+                      "// programme and grid as the combined table. VintageEngine::tableCompDb combines them.\n"
+                      "#pragma once\n#include \"AutoGainTables.h\"\n\nnamespace uvp::agc\n{\n"
+                      "inline const float (&suppOnlyTable())[kInputSteps][kHpfSteps][kAmountSteps]\n{\n"
+                      "    static const float t[kInputSteps][kHpfSteps][kAmountSteps] = {\n";
+    for (int ii = 0; ii < kInputSteps; ++ii)
+    {
+        out += "      {\n";
+        for (int h = 0; h < kHpfSteps; ++h) out += "        " + row (supp[ii][h]) + (h + 1 < kHpfSteps ? ",\n" : "\n");
+        out += ii + 1 < kInputSteps ? "      },\n" : "      }\n";
+    }
+    out += "    };\n    return t;\n}\n\ninline const float (&harmOnlyTable())[3][kInputSteps][kHpfSteps][kAmountSteps]\n{\n"
+           "    static const float t[3][kInputSteps][kHpfSteps][kAmountSteps] = {\n";
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        out += "    {\n";
+        for (int ii = 0; ii < kInputSteps; ++ii)
+        {
+            out += "      {\n";
+            for (int h = 0; h < kHpfSteps; ++h) out += "        " + row (harm[mode][ii][h]) + (h + 1 < kHpfSteps ? ",\n" : "\n");
+            out += ii + 1 < kInputSteps ? "      },\n" : "      }\n";
+        }
+        out += mode < 2 ? "    },\n" : "    }\n";
+    }
+    out += "    };\n    return t;\n}\n} // namespace uvp::agc\n";
+    juce::File (headerPath).replaceWithText (out);
+    std::printf ("wrote %s\n", headerPath.toRawUTF8());
+    return 0;
+}
+
+int cmdCalibrateAdvX (const juce::String& headerPath)
+{
+    // ADV: what running SUPPRESSION and HARMONICS together changes beyond each one alone, on a
+    // coarse grid of the two (the diagonal and the axes come from the existing tables).
+    using namespace agc;
+    const Sig ref = brightMix ((size_t) (kFs * 2.5), 3);   // the calibration programme
+    constexpr int G = kAdvGridSteps;
+    static float I[3][kInputSteps][kHpfSteps][G][G];
+    auto idx = [] (float a) { return (int) std::lround (a * 2.0f); };
+    for (int mode = 0; mode < 3; ++mode)
+        for (int ii = 0; ii < kInputSteps; ++ii)
+            for (int h = 0; h < kHpfSteps; ++h)
+                for (int si = 0; si < G; ++si)
+                    for (int hi = 0; hi < G; ++hi)
+                    {
+                        float v = 0.0f;
+                        if (si > 0 && si == hi)
+                        {
+                            const int a = idx (kAdvGrid[si]);
+                            v = vintageTable()[mode][ii][h][a] - suppOnlyTable()[ii][h][a] - harmOnlyTable()[mode][ii][h][a];
+                        }
+                        I[mode][ii][h][si][hi] = v;
+                    }
+    std::atomic<int> nextJob { 0 }, done { 0 };
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 2; ++t)
+        workers.emplace_back ([&]
+        {
+            for (int job; (job = nextJob++) < 3 * kInputSteps;)
+            {
+                const int mode = job / kInputSteps, ii = job % kInputSteps;
+                for (int h = 0; h < kHpfSteps; ++h)
+                    for (int si = 1; si < G; ++si)
+                        for (int hi = 1; hi < G; ++hi)
+                        {
+                            if (si == hi) continue;
+                            const float S = kAdvGrid[si], H = kAdvGrid[hi];
+                            EngineParams p;
+                            p.mode = mode; p.inputDb = -18.0f + 6.0f * (float) ii;
+                            p.hpfOn = h > 0; p.hpfHz = h > 0 ? kHpfHz[h - 1] : 4000.0f;
+                            p.amount = std::max (S, H);
+                            p.suppShare = S / p.amount; p.harmShare = H / p.amount;
+                            const float c = measureCompDb (ref, p);
+                            I[mode][ii][h][si][hi] = c - suppOnlyTable()[ii][h][idx (S)] - harmOnlyTable()[mode][ii][h][idx (H)];
+                        }
+                std::printf ("mode %d input %+3d done (%d/21)\n", mode, -18 + 6 * ii, ++done);
+                std::fflush (stdout);
+            }
+        });
+    for (auto& w : workers) w.join();
+
+    std::string out = "// Unique Vintage Processor — auto gain for ADV: SUPPRESSION x HARMONICS interaction\n"
+                      "// (generated by UVPHarness calibrateadvx). dB to add to suppression-alone + harmonics-alone,\n"
+                      "// per mode / input / high-pass knot / SUPPRESSION grid / HARMONICS grid.\n"
+                      "#pragma once\n#include \"AutoGainTables.h\"\n\nnamespace uvp::agc\n{\n"
+                      "constexpr int kAdvGridSteps = 6;\n"
+                      "constexpr float kAdvGrid[kAdvGridSteps] = { 0.0f, 2.0f, 4.0f, 6.0f, 8.0f, 11.0f };\n"
+                      "inline const float (&interactionTable())[3][kInputSteps][kHpfSteps][kAdvGridSteps][kAdvGridSteps]\n{\n"
+                      "    static const float t[3][kInputSteps][kHpfSteps][kAdvGridSteps][kAdvGridSteps] = {\n";
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        out += "    {\n";
+        for (int ii = 0; ii < kInputSteps; ++ii)
+        {
+            out += "     {\n";
+            for (int h = 0; h < kHpfSteps; ++h)
+            {
+                out += "      {";
+                for (int si = 0; si < G; ++si)
+                {
+                    out += " {";
+                    for (int hi = 0; hi < G; ++hi)
+                        out += juce::String (I[mode][ii][h][si][hi], 2).toStdString() + "f" + (hi + 1 < G ? "," : "");
+                    out += si + 1 < G ? "}," : "}";
+                }
+                out += h + 1 < kHpfSteps ? " },\n" : " }\n";
+            }
+            out += ii + 1 < kInputSteps ? "     },\n" : "     }\n";
+        }
+        out += mode < 2 ? "    },\n" : "    }\n";
+    }
+    out += "    };\n    return t;\n}\n} // namespace uvp::agc\n";
+    juce::File (headerPath).replaceWithText (out);
+    std::printf ("wrote %s\n", headerPath.toRawUTF8());
+    return 0;
+}
+
+int cmdCalibrateAdvLpf (const juce::String& headerPath)
+{
+    // ADV with the FILTER low-pass in: the residual of the low-pass model with only SUPPRESSION and
+    // with only HARMONICS running (measured like calibratelpf: AG on, residual off, loudness error)
+    using namespace agc;
+    const Sig ref = brightMix ((size_t) (kFs * 2.5), 3);
+    constexpr int NA = kLpfAmountSteps; // the new table uses the main low-pass table's amount knots
+    static float rs[kInputSteps][kHpfSteps][kLpfSteps][NA];
+    static float rh[3][kInputSteps][kHpfSteps][kLpfSteps][NA];
+    // reuse knots the current table already has, unless UVP_FULL asks for everything to be measured again
+    const bool full = std::getenv ("UVP_FULL") != nullptr;
+    auto oldKnot = [full] (float a) { if (! full) for (int k = 0; k < kAdvLpfAmountSteps; ++k) if (std::abs (kLpfAmounts[k] - a) < 1.0e-3f) return k; return -1; };
+    std::atomic<int> nextJob { 0 }, done { 0 };
+    std::vector<std::thread> workers;
+    VintageEngine::useLpfResidual = false;
+    for (int t = 0; t < 2; ++t)
+        workers.emplace_back ([&]
+        {
+            for (int job; (job = nextJob++) < 4 * kInputSteps;)
+            {
+                const int kind = job / kInputSteps, ii = job % kInputSteps; // kind 0 = suppression, 1..3 = harmonics mode 0..2
+                for (int h = 0; h < kHpfSteps; ++h)
+                    for (int l = 0; l < kLpfSteps; ++l)
+                        for (int a = 0; a < NA; ++a)
+                        {
+                            float resid = 0.0f;
+                            const float hp = h > 0 ? kHpfHz[h - 1] : 20.0f;
+                            const int ok = oldKnot (kLpfAmounts[a]);
+                            if (ok >= 0) // already measured
+                                resid = kind == 0 ? suppOnlyLpfResidualTable()[ii][h][l][ok] : harmOnlyLpfResidualTable()[kind - 1][ii][h][l][ok];
+                            else if (kLpfHz[l] > hp * 1.01f)
+                            {
+                                EngineParams p;
+                                p.mode = kind == 0 ? 0 : kind - 1;
+                                p.amount = kLpfAmounts[a];
+                                p.suppShare = kind == 0 ? 1.0f : 0.0f;
+                                p.harmShare = kind == 0 ? 0.0f : 1.0f;
+                                p.inputDb = -18.0f + 6.0f * (float) ii;
+                                p.hpfOn = h > 0;
+                                p.hpfHz = h > 0 ? kHpfHz[h - 1] : 4000.0f;
+                                p.lpfOn = true;
+                                p.lpfHz = kLpfHz[l];
+                                p.autoGain = true;
+                                p.osIndex = 1;
+                                int lat = 0;
+                                const Sig o = runEngine (ref, p, 512, &lat);
+                                Sig al (ref.size());
+                                for (size_t i = 0; i + (size_t) lat < o.size(); ++i) { al.l[i] = o.l[i + (size_t) lat]; al.r[i] = o.r[i + (size_t) lat]; }
+                                resid = juce::jlimit (-12.0f, 12.0f, (float) (kLoudness (ref, (size_t) kFs / 2) - kLoudness (al, (size_t) kFs / 2)));
+                            }
+                            if (kind == 0) rs[ii][h][l][a] = resid; else rh[kind - 1][ii][h][l][a] = resid;
+                        }
+                std::printf ("%s input %+3d done (%d/28)\n", kind == 0 ? "suppression" : (juce::String ("harmonics mode ") + juce::String (kind - 1)).toRawUTF8(),
+                             -18 + 6 * ii, ++done);
+                std::fflush (stdout);
+            }
+        });
+    for (auto& w : workers) w.join();
+    VintageEngine::useLpfResidual = true;
+
+    auto block4 = [&] (const float (&v)[kHpfSteps][kLpfSteps][NA], const char* indent)
+    {
+        std::string o;
+        for (int h = 0; h < kHpfSteps; ++h)
+        {
+            o += indent; o += "{";
+            for (int l = 0; l < kLpfSteps; ++l)
+            {
+                o += " {";
+                for (int a = 0; a < NA; ++a) o += juce::String (v[h][l][a], 2).toStdString() + "f" + (a + 1 < NA ? "," : "");
+                o += l + 1 < kLpfSteps ? "}," : "}";
+            }
+            o += h + 1 < kHpfSteps ? " },\n" : " }\n";
+        }
+        return o;
+    };
+    std::string out = "// Unique Vintage Processor — auto gain for ADV with the FILTER low-pass in (generated by\n"
+                      "// UVPHarness calibrateadvlpf): the low-pass model's residual with only SUPPRESSION and with only\n"
+                      "// HARMONICS running, per input / high-pass knot / low-pass knot / amount knot.\n"
+                      "#pragma once\n#include \"AutoGainTables.h\"\n#include \"AutoGainLpf.h\"\n\nnamespace uvp::agc\n{\n"
+                      "constexpr int kAdvLpfAmountSteps = kLpfAmountSteps; // at kLpfAmounts\n"
+                      "inline const float (&suppOnlyLpfResidualTable())[kInputSteps][kHpfSteps][kLpfSteps][kAdvLpfAmountSteps]\n{\n"
+                      "    static const float t[kInputSteps][kHpfSteps][kLpfSteps][kAdvLpfAmountSteps] = {\n";
+    for (int ii = 0; ii < kInputSteps; ++ii)
+        out += "     {\n" + block4 (rs[ii], "      ") + (ii + 1 < kInputSteps ? "     },\n" : "     }\n");
+    out += "    };\n    return t;\n}\n"
+           "inline const float (&harmOnlyLpfResidualTable())[3][kInputSteps][kHpfSteps][kLpfSteps][kAdvLpfAmountSteps]\n{\n"
+           "    static const float t[3][kInputSteps][kHpfSteps][kLpfSteps][kAdvLpfAmountSteps] = {\n";
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        out += "    {\n";
+        for (int ii = 0; ii < kInputSteps; ++ii)
+            out += "     {\n" + block4 (rh[mode][ii], "      ") + (ii + 1 < kInputSteps ? "     },\n" : "     }\n");
+        out += mode < 2 ? "    },\n" : "    }\n";
+    }
+    out += "    };\n    return t;\n}\n} // namespace uvp::agc\n";
+    juce::File (headerPath).replaceWithText (out);
+    std::printf ("wrote %s\n", headerPath.toRawUTF8());
+    return 0;
+}
+
+int cmdOsLat()
+{
+    // the halfband chain's fractional latency per rate / factor (what FracDelay rounds up)
+    using OS = juce::dsp::Oversampling<float>;
+    for (double fs : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
+        for (int stages = 0; stages <= 4; ++stages)
+        {
+            OS os (2);
+            if (stages <= 0) os.addDummyOversamplingStage();
+            const double band = std::min (0.4535 * fs, 24000.0);
+            for (int n = 0; n < stages; ++n)
+            {
+                double tw = 0.06;
+                if (n > 0) { const double rate = fs * std::pow (2.0, (double) (n + 1)); tw = std::clamp (2.0 * (0.25 - band / rate) - 0.01, 0.06, 0.42); }
+                os.addOversamplingStage (OS::filterHalfBandFIREquiripple, (float) tw, -110.0f, (float) tw, -110.0f);
+            }
+            os.setUsingIntegerLatency (false);
+            const double l = os.getLatencyInSamples();
+            const double frac = std::ceil (l - 1e-9) - l;
+            std::printf ("%6.0f  %2dx  latency %8.4f  frac %.4f  reversed-taps error %+.3f samples\n", fs, 1 << stages, l, frac, 1.0 - 2.0 * frac);
+        }
     return 0;
 }
 
@@ -974,6 +1441,238 @@ int cmdCpu()
         }
         std::printf ("  even 4x, low-pass %s: %5.2f%%\n", lpOn ? "at 12 kHz" : "off      ", 100.0 * best / 6.0);
     }
+    // MORE COLOUR's TAPE PHASE: NATURAL vs LINEAR (even 4.2, 4x), and LINEAR with MORE COLOUR off
+    for (int cfg = 0; cfg < 4; ++cfg)
+    {
+        double best = 1.0e9;
+        for (int rep = 0; rep < 3; ++rep)
+        {
+            EngineParams p;
+            p.amount = 4.2f; p.mode = 0; p.osIndex = 2; p.hpfHz = 4000.0f;
+            p.tapeOn = cfg == 1 || cfg == 2; p.tapeModel = 1; p.tapeLinear = cfg >= 2;
+            VintageEngine e;
+            const auto t0 = std::chrono::high_resolution_clock::now();
+            runEngine (in, p, 512, nullptr, &e);
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            best = std::min (best, std::chrono::duration<double> (t1 - t0).count());
+        }
+        const char* names[] = { "MORE COLOUR off          ", "MORE COLOUR NATURAL      ", "MORE COLOUR LINEAR       ", "LINEAR, MORE COLOUR off  " };
+        std::printf ("  even 4x, %s: %5.2f%%\n", names[cfg], 100.0 * best / 6.0);
+    }
+    return 0;
+}
+
+int cmdAgAdv()
+{
+    // ADV: SUPPRESSION and HARMONICS set apart. Measured compensation (AG off) against the tables'
+    // prediction, for each way of combining them. A different programme from the calibration one.
+    const Sig ref = brightMix ((size_t) (kFs * 2.5), 11);
+    struct Pair { float s, h; };
+    const Pair pairs[] = { { 6, 6 }, { 11, 11 }, { 11, 3 }, { 3, 11 }, { 8, 4 }, { 4, 8 }, { 11, 0 }, { 0, 11 },
+                           { 6, 9 }, { 9, 6 }, { 2, 7 }, { 7, 2 }, { 11, 6 }, { 6, 11 }, { 0, 6 }, { 0, 9 }, { 6, 0 }, { 9, 0 } };
+    struct Case { int mode; float in, hpf; bool hpfOn; float lpf; };
+    std::vector<Case> cases;
+    for (int mode = 0; mode < 3; ++mode)
+        for (float in : { -6.0f, 6.0f })
+            for (float hpf : { 1000.0f, 4000.0f })
+                for (float lpf : { 20000.0f, 9000.0f })
+                    cases.push_back ({ mode, in, hpf, true, lpf });
+    cases.push_back ({ 0, 0.0f, 4000.0f, false, 20000.0f });
+    cases.push_back ({ 2, 0.0f, 4000.0f, false, 20000.0f });
+
+    constexpr int NB = 2, NL = 6;
+    struct Row { float measured; float pred[NB][NL]; };
+    std::vector<Row> rows (cases.size() * std::size (pairs));
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 2; ++t)
+        workers.emplace_back ([&, t]
+        {
+            for (size_t k = (size_t) t; k < rows.size(); k += 2)
+            {
+                const auto& c = cases[k / std::size (pairs)];
+                const auto& pr = pairs[k % std::size (pairs)];
+                EngineParams p;
+                p.mode = c.mode; p.inputDb = c.in; p.hpfHz = c.hpf; p.hpfOn = c.hpfOn;
+                p.lpfHz = c.lpf; p.lpfOn = c.lpf < 19990.0f;
+                p.amount = std::max (pr.s, pr.h);
+                p.suppShare = p.amount > 0 ? pr.s / p.amount : 1.0f;
+                p.harmShare = p.amount > 0 ? pr.h / p.amount : 1.0f;
+                rows[k].measured = measureCompDb (ref, p);
+            }
+        });
+    for (auto& w : workers) w.join();
+    for (size_t k = 0; k < rows.size(); ++k)
+    {
+        const auto& c = cases[k / std::size (pairs)];
+        const auto& pr = pairs[k % std::size (pairs)];
+        for (int b = 0; b < NB; ++b)
+            for (int l = 0; l < NL; ++l)
+            {
+                VintageEngine::advBothRule = b;
+                VintageEngine::advLpfRule = l;
+                rows[k].pred[b][l] = VintageEngine::vintageCompDb (c.mode, pr.s, pr.h, c.hpf, c.hpfOn, c.lpf, c.lpf < 19990.0f, c.in);
+            }
+    }
+    VintageEngine::advBothRule = 0;
+    VintageEngine::advLpfRule = 0;
+
+    const char* bothNames[] = { "grid", "min", "-", "-" };
+    const char* lpfNames[] = { "tables", "max", "mean", "H", "tblmax", "tblmean" };
+    std::printf ("ADV auto gain: prediction - measurement (dB), measured interaction grid, low-pass residual tables\n");
+    for (size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto& c = cases[ci];
+        std::printf ("  mode %d in %+3.0f hpf %5.0f%s lpf %5.0f:", c.mode, c.in, c.hpf, c.hpfOn ? "" : "(off)", c.lpf);
+        for (size_t pi = 0; pi < std::size (pairs); ++pi)
+        {
+            const auto& r = rows[ci * std::size (pairs) + pi];
+            std::printf (" %2.0f/%-2.0f%+5.2f", pairs[pi].s, pairs[pi].h, r.pred[0][0] - r.measured);
+        }
+        std::printf ("\n");
+    }
+    std::printf ("rules (interaction / low-pass residual): rms, worst  [unequal pairs only]\n");
+    for (int b = 0; b < NB; ++b)
+        for (int l = 0; l < NL; ++l)
+        {
+            double ss = 0, worst = 0; int cnt = 0;
+            double ssL = 0, worstL = 0; int cntL = 0;
+            for (size_t k = 0; k < rows.size(); ++k)
+            {
+                const auto& pr = pairs[k % std::size (pairs)];
+                if (pr.s == pr.h) continue;
+                const double e = rows[k].pred[b][l] - rows[k].measured;
+                ss += e * e; worst = std::max (worst, std::abs (e)); ++cnt;
+                if (cases[k / std::size (pairs)].lpf < 19990.0f) { ssL += e * e; worstL = std::max (worstL, std::abs (e)); ++cntL; }
+            }
+            std::printf ("  %-4s / %-4s  all %.2f, %.2f   with low-pass %.2f, %.2f\n", bothNames[b], lpfNames[l],
+                         std::sqrt (ss / cnt), worst, std::sqrt (ssL / std::max (1, cntL)), worstL);
+        }
+    double ssE = 0, worstE = 0; int cntE = 0;
+    for (size_t k = 0; k < rows.size(); ++k)
+        if (pairs[k % std::size (pairs)].s == pairs[k % std::size (pairs)].h)
+        {
+            const double e = rows[k].pred[0][0] - rows[k].measured;
+            ssE += e * e; worstE = std::max (worstE, std::abs (e)); ++cntE;
+        }
+    std::printf ("  (equal pairs, the original tables: rms %.2f, worst %.2f)\n", std::sqrt (ssE / cntE), worstE);
+    return 0;
+}
+
+int cmdLinearTape()
+{
+    // 1. Each LINEAR response against the biquads it stands in for, and its symmetry (linear phase)
+    std::printf ("LINEAR tape responses vs the NATURAL biquads (worst dB difference 20 Hz - 20 kHz, and below 30 Hz)\n");
+    for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+    {
+        TapeMachine t;
+        t.prepare (fs, 2, 512);
+        std::printf ("  %6.0f Hz:", fs);
+        for (int m = 0; m < kNumTapeModels; ++m)
+        {
+            const auto h = t.linearImpulseForTest (m);
+            const int L = (int) h.size();
+            double asym = 0.0;
+            for (int n = 1; n < L; ++n) asym = std::max (asym, (double) std::abs (h[(size_t) n] - h[(size_t) (L - n)]));
+            const int N = 4 * L;
+            int order = 0; while ((1 << order) < N) ++order;
+            juce::dsp::FFT fft (order);
+            std::vector<float> buf ((size_t) (2 * N), 0.0f);
+            std::copy (h.begin(), h.end(), buf.begin());
+            fft.performFrequencyOnlyForwardTransform (buf.data());
+            double worst = 0.0, worstLow = 0.0;
+            for (double f = 20.0; f <= 20000.0 && f < 0.49 * fs; f *= 1.02)
+            {
+                const double kf = f * N / fs;
+                const int k0 = (int) kf;
+                const double mag = buf[(size_t) k0] + (kf - k0) * (buf[(size_t) k0 + 1] - buf[(size_t) k0]);
+                const double ref = TapeMachine::playbackMagnitudeForTest (m, fs, f);
+                const double e = std::abs (20.0 * std::log10 (std::max (1e-9, mag) / std::max (1e-9, ref)));
+                if (ref < 0.01) continue; // below -40 dB the shape no longer matters
+                (f < 30.0 ? worstLow : worst) = std::max (f < 30.0 ? worstLow : worst, e);
+            }
+            std::printf ("  %s %.2f/%.2f%s", tapeModel (m).name + 5, worst, worstLow, asym > 1e-7 ? " ASYM" : "");
+        }
+        std::printf ("\n");
+    }
+
+    // 2. Changes while playing: no clicks, no gaps. A 220 Hz tone through MORE COLOUR (AMOUNT 0 so the
+    //    vintage section is transparent); click = biggest 2nd difference in the window / the steady one.
+    struct Ev { double t; const char* what; };
+    const Ev evs[] = { { 1.0, "MC off (LINEAR)" }, { 2.0, "MC on" }, { 3.0, "model SOLID -> HOME" }, { 4.0, "oversampling 4x -> 8x" },
+                       { 5.0, "TAPE PHASE -> NATURAL" }, { 6.0, "model HOME -> GARAGE (NATURAL)" }, { 7.0, "TAPE PHASE -> LINEAR" },
+                       { 8.0, "MC off" }, { 8.5, "model -> CASSETTE while off" }, { 9.0, "MC on" }, { 10.0, "TAPE PHASE -> NATURAL, MC off" },
+                       { 11.0, "TAPE PHASE -> LINEAR while off" }, { 12.0, "MC on" }, { 13.0, "TAPE PHASE -> NATURAL" },
+                       { 14.0, "MC off (NATURAL)" }, { 15.0, "MC on (NATURAL)" }, { 16.0, "oversampling 8x -> 2x (NATURAL)" },
+                       { 17.0, "model -> SILK (NATURAL)" } };
+    const double fs = 48000.0;
+    const size_t total = (size_t) (fs * 18.5);
+    Sig in (total);
+    for (size_t i = 0; i < total; ++i) in.l[i] = in.r[i] = (float) (0.25 * std::sin (kTwoPi * 220.0 * (double) i / fs));
+    EngineParams p;
+    p.amount = 0.0f; p.autoGain = false; p.osIndex = 2; p.tapeOn = true; p.tapeModel = 1; p.tapeLinear = true;
+    for (int block : { 512, 61 })
+    {
+        VintageEngine e;
+        auto q = p;
+        e.setParams (q);
+        e.prepare (fs, 512, 2);
+        Sig out = in;
+        size_t next = 0;
+        std::vector<int> latAt (std::size (evs), 0);
+        for (size_t pos = 0; pos < total; pos += (size_t) block)
+        {
+            while (next < std::size (evs) && (double) pos >= evs[next].t * fs)
+            {
+                switch (next)
+                {
+                    case 0: q.tapeOn = false; break;
+                    case 1: q.tapeOn = true; break;
+                    case 2: q.tapeModel = 2; break;
+                    case 3: q.osIndex = 3; break;
+                    case 4: q.tapeLinear = false; break;
+                    case 5: q.tapeModel = 3; break;
+                    case 6: q.tapeLinear = true; break;
+                    case 7: q.tapeOn = false; break;
+                    case 8: q.tapeModel = 4; break;
+                    case 9: q.tapeOn = true; break;
+                    case 10: q.tapeLinear = false; q.tapeOn = false; break;
+                    case 11: q.tapeLinear = true; break;
+                    case 12: q.tapeOn = true; break;
+                    case 13: q.tapeLinear = false; break;
+                    case 14: q.tapeOn = false; break;
+                    case 15: q.tapeOn = true; break;
+                    case 16: q.osIndex = 1; break;
+                    case 17: q.tapeModel = 0; break;
+                    default: break;
+                }
+                ++next;
+            }
+            e.setParams (q);
+            const int n = (int) std::min<size_t> ((size_t) block, total - pos);
+            float* ch[2] = { out.l.data() + pos, out.r.data() + pos };
+            e.process (ch, 2, n);
+            for (size_t k = 0; k < std::size (evs); ++k)
+                if ((double) pos < (evs[k].t + 0.4) * fs) latAt[k] = e.getLatencySamples();
+        }
+        auto d2 = [&] (size_t i) { return std::abs (out.l[i] - 2.0f * out.l[i - 1] + out.l[i - 2]); };
+        auto rms = [&] (size_t a, size_t len) { double s2 = 0; for (size_t i = a; i < a + len; ++i) s2 += (double) out.l[i] * out.l[i]; return std::sqrt (s2 / (double) len); };
+        float base = 0.0f;
+        for (size_t i = (size_t) (0.5 * fs); i < (size_t) (0.95 * fs); ++i) base = std::max (base, d2 (i));
+        const double steady = rms ((size_t) (0.5 * fs), (size_t) (0.4 * fs));
+        std::printf ("block %d: steady 2nd difference %.2e, level %.3f\n", block, base, steady);
+        for (size_t k = 0; k < std::size (evs); ++k)
+        {
+            const size_t a = (size_t) (evs[k].t * fs), b = std::min (total, (size_t) ((evs[k].t + (k + 1 < std::size (evs) ? std::min (0.95, evs[k + 1].t - evs[k].t) : 1.0)) * fs));
+            float worst = 0.0f;
+            for (size_t i = a; i < b; ++i) worst = std::max (worst, d2 (i));
+            // level dips: 5 ms windows, outside the deliberate TAPE PHASE mute
+            double lo = 1e9, hi = 0;
+            for (size_t w = a; w + 240 <= b; w += 240) { const double r = rms (w, 240); lo = std::min (lo, r); hi = std::max (hi, r); }
+            std::printf ("  %5.2f s  %-32s click x%5.1f   level %+6.1f .. %+5.1f dB   latency %d\n", evs[k].t, evs[k].what, worst / base,
+                         20.0 * std::log10 (std::max (1e-9, lo) / steady), 20.0 * std::log10 (hi / steady), latAt[k]);
+        }
+        if (block == 512) writeWav (juce::File::getCurrentWorkingDirectory().getChildFile ("linear_switching.wav"), out);
+    }
     return 0;
 }
 
@@ -1176,8 +1875,16 @@ int main (int argc, char** argv)
     if (cmd == "jaalias") return cmdJaAlias();
     if (cmd == "agcheck") return cmdAgCheck();
     if (cmd == "aglpf") return cmdAgLpf();
+    if (cmd == "calibrateadv") return cmdCalibrateAdv (argc > 2 ? argv[2] : "AutoGainAdvTables.h");
     if (cmd == "aglpfx") return cmdAgLpfExtreme();
     if (cmd == "mix") return cmdMix();
+    if (cmd == "phase") return cmdPhase();
+    if (cmd == "latency") return cmdLatency();
+    if (cmd == "agadv") return cmdAgAdv();
+    if (cmd == "oslat") return cmdOsLat();
+    if (cmd == "calibrateadvlpf") return cmdCalibrateAdvLpf (argc > 2 ? argv[2] : "AutoGainAdvLpf.h");
+    if (cmd == "calibrateadvx") return cmdCalibrateAdvX (argc > 2 ? argv[2] : "AutoGainAdvInteraction.h");
+    if (cmd == "lineartape") return cmdLinearTape();
     if (cmd == "calibratelpf") return cmdCalibrateLpf (argc > 2 ? argv[2] : "AutoGainLpfTables.h");
     if (cmd == "display") return cmdDisplay();
     if (cmd == "calibtape") return cmdCalibTape();

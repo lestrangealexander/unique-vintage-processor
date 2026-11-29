@@ -23,13 +23,21 @@ inline constexpr const char* bypass = "bypass";
 inline constexpr const char* moreColour = "moreColour";
 inline constexpr const char* tapeModel = "tapeModel";
 inline constexpr const char* tapeDrive = "tapeDrive";
+// ADV: SUPPRESSION and HARMONICS follow AMOUNT in proportion (stored as that proportion),
+// EQ is a fixed boost/cut of the processed band, and MORE COLOUR can run linear phase
+inline constexpr const char* suppShare = "suppShare";
+inline constexpr const char* harmShare = "harmShare";
+inline constexpr const char* eqOn = "eqOn";
+inline constexpr const char* eqDb = "eqDb";
+inline constexpr const char* tapeLinear = "tapeLinear";
 } // namespace ParamIDs
 
-class UniqueVintageProcessor final : public juce::AudioProcessor
+class UniqueVintageProcessor final : public juce::AudioProcessor,
+                                      private juce::AsyncUpdater
 {
 public:
     UniqueVintageProcessor();
-    ~UniqueVintageProcessor() override = default;
+    ~UniqueVintageProcessor() override { cancelPendingUpdate(); }
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -69,9 +77,15 @@ public:
     static constexpr float kLpfTopHz = 20000.0f;
     static bool lpfEngaged (float hz) noexcept { return hz < kLpfTopHz - 10.0f; }
 
+    /** What SUPPRESSION / HARMONICS actually run at: AMOUNT times its ADV proportion, never past 11. */
+    static float effectiveAmount (float amount, float share) noexcept { return std::min (11.0f, std::max (0.0f, amount * share)); }
+
 private:
+    void handleAsyncUpdate() override { setLatencySamples (reportedLatency.load()); }
+
     uvp::VintageEngine engine;
     juce::AudioProcessorParameter* bypassParam = nullptr;
+    std::atomic<int> reportedLatency { 0 };   // TAPE PHASE changes the latency while playing
 
     std::atomic<float>* pInput = nullptr;  std::atomic<float>* pOutput = nullptr;
     std::atomic<float>* pAutoGain = nullptr; std::atomic<float>* pAmount = nullptr;
@@ -82,6 +96,8 @@ private:
     std::atomic<float>* pDelta = nullptr;  std::atomic<float>* pBypass = nullptr;
     std::atomic<float>* pMoreColour = nullptr; std::atomic<float>* pTapeModel = nullptr;
     std::atomic<float>* pTapeDrive = nullptr;
+    std::atomic<float>* pSuppShare = nullptr; std::atomic<float>* pHarmShare = nullptr;
+    std::atomic<float>* pEqOn = nullptr; std::atomic<float>* pEqDb = nullptr; std::atomic<float>* pTapeLinear = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UniqueVintageProcessor)
 };

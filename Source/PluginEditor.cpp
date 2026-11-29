@@ -73,6 +73,152 @@ private:
 };
 
 //==============================================================================
+/** ADV: SUPPRESSION / HARMONICS (0-11, following AMOUNT in proportion), EQ, tape phase, reset. */
+class AdvPanel final : public juce::Component
+{
+public:
+    /** Asks the faceplate for a type-in box (centre in this panel's coordinates). */
+    std::function<void (juce::Point<float>, int, const juce::String&, std::function<void (const juce::String&)>)> onTypeIn;
+
+    explicit AdvPanel (UniqueVintageProcessor& p)
+        : proc (p),
+          supp ("SUPPRESSION", param (p, ParamIDs::suppShare), param (p, ParamIDs::amount)),
+          harm ("HARMONICS", param (p, ParamIDs::harmShare), param (p, ParamIDs::amount))
+    {
+        for (auto* k : { &supp, &harm })
+        {
+            k->knob.setInterceptsMouseClicks (false, true);
+            addAndMakeVisible (k->knob);
+            k->knob.slider.onDoubleClick = [this, k]
+            {
+                if (onTypeIn != nullptr && k->knob.slider.isEnabled())
+                    onTypeIn (k->knob.getKnobCentre(), 80, juce::String (k->knob.slider.getValue(), 1),
+                              [k] (const juce::String& t) { if (auto v = uvp::parseTypedValue (t, false)) k->setFromEffective (*v, true); });
+            };
+        }
+        supp.knob.placeAt (82.0f, 98.0f);
+        harm.knob.placeAt (214.0f, 98.0f);
+
+        eqPill.setClickingTogglesState (true);
+        addAndMakeVisible (eqPill);
+        eqPill.setBounds (20, 202, 46, 24);
+        eqOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, ParamIDs::eqOn, eqPill);
+        eqPill.onStateChange = [this] { eq.setAlpha (eqPill.getToggleState() ? 1.0f : 0.45f); };
+
+        eq.setSliderStyle (juce::Slider::LinearHorizontal);
+        eq.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        eq.setSliderSnapsToMousePosition (false);
+        eq.getProperties().set ("onWhite", true);
+        eq.getProperties().set ("bipolar", true);
+        addAndMakeVisible (eq);
+        eq.setBounds (90 - 11, 214 - 33, (276 - 90) + 22, 44);
+        eqAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, ParamIDs::eqDb, eq);
+        eq.setDoubleClickReturnValue (true, 0.0);
+        eq.onDoubleClick = [this]
+        {
+            if (onTypeIn == nullptr) return;
+            auto& prm = param (proc, ParamIDs::eqDb);
+            onTypeIn ({ (float) eq.getX() + (float) eq.getPositionOfValue (eq.getValue()), 214.0f - 22.0f }, 76,
+                      prm.getCurrentValueAsText(), [&prm] (const juce::String& t) { if (auto v = uvp::parseTypedValue (t, false)) setFromTyped (prm, *v); });
+        };
+        eq.setAlpha (0.45f);
+
+        addAndMakeVisible (phase);
+        phase.setBounds (128, 268, 148, 26);
+        phase.onChange = [this] (int i) { phaseAtt->setValueAsCompleteGesture ((float) i); };
+        phaseAtt = std::make_unique<juce::ParameterAttachment> (param (proc, ParamIDs::tapeLinear),
+                                                                [this] (float v) { phase.setSelected (v > 0.5f ? 1 : 0); });
+        phaseAtt->sendInitialUpdate();
+
+        addAndMakeVisible (reset);
+        reset.setBounds (296 - 16 - 30, 12, 30, 30);
+        reset.onClick = [this]
+        {
+            for (const auto& [id, v] : { std::pair<const char*, float> { ParamIDs::suppShare, 1.0f }, { ParamIDs::harmShare, 1.0f },
+                                         { ParamIDs::eqOn, 0.0f }, { ParamIDs::eqDb, 0.0f }, { ParamIDs::tapeLinear, 0.0f } })
+                setFromTyped (param (proc, id), v);
+        };
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto b = getLocalBounds().toFloat();
+        g.setColour (col::white);
+        g.fillRoundedRectangle (b, 14.0f);
+        drawText (g, "ADVANCED", 20.0f, 33.0f, font (Weight::Bold, 12.5f, 1.6f), col::ink, Anchor::Start);
+        g.setColour (col::ink.withAlpha (0.1f));
+        g.fillRect (20.0f, 172.0f, b.getWidth() - 40.0f, 1.0f);
+        g.fillRect (20.0f, 252.0f, b.getWidth() - 40.0f, 1.0f);
+        const auto small = font (Weight::SemiBold, 9.0f, 1.0f);
+        drawText (g, juce::String::fromUTF8 ("\xe2\x88\x92") + "6", 90.0f, 242.0f, small, col::ink.withAlpha (0.45f));
+        drawText (g, "0", 183.0f, 242.0f, small, col::ink.withAlpha (0.45f));
+        drawText (g, "+6", 276.0f, 242.0f, small, col::ink.withAlpha (0.45f));
+        drawText (g, "TAPE PHASE", 20.0f, 285.0f, font (Weight::SemiBold, 10.5f, 1.4f), col::ink, Anchor::Start);
+    }
+
+private:
+    /** A knob showing AMOUNT x its proportion (0-11); turning it sets the proportion. */
+    struct ShareKnob
+    {
+        ShareKnob (const juce::String& name, juce::RangedAudioParameter& s, juce::RangedAudioParameter& a)
+            : knob (name, 26.0f, 4.0f, false, 52.0f, 10.0f, 1.4f, Weight::SemiBold, true), share (s), amount (a)
+        {
+            auto& sl = knob.slider;
+            sl.setRange (0.0, 11.0, 0.01);
+            sl.textFromValueFunction = [] (double v) { return juce::String (v, 1); };
+            sl.getProperties().set ("onWhite", true);
+            sl.getProperties().set ("valueAlways", true);
+            sl.setDoubleClickReturnValue (false, 0.0);
+            sl.onDragStart = [this] { dragging = true; shareAtt->beginGesture(); };
+            sl.onDragEnd = [this] { dragging = false; shareAtt->endGesture(); };
+            sl.onValueChange = [this] { if (! updating) setFromEffective ((float) knob.slider.getValue(), ! dragging); };
+            shareAtt = std::make_unique<juce::ParameterAttachment> (share, [this] (float) { refresh(); });
+            amountAtt = std::make_unique<juce::ParameterAttachment> (amount, [this] (float) { refresh(); });
+            refresh();
+        }
+
+        float amountNow() const { return amount.convertFrom0to1 (amount.getValue()); }
+        float shareNow() const { return share.convertFrom0to1 (share.getValue()); }
+
+        void refresh()
+        {
+            updating = true;
+            knob.slider.setValue (UniqueVintageProcessor::effectiveAmount (amountNow(), shareNow()), juce::dontSendNotification);
+            const bool live = amountNow() > 0.005f; // nothing to share out at AMOUNT 0
+            knob.slider.setEnabled (live);
+            knob.setAlpha (live ? 1.0f : 0.4f);
+            knob.repaint();
+            updating = false;
+        }
+
+        void setFromEffective (float v, bool completeGesture)
+        {
+            const float a = amountNow();
+            if (a <= 0.005f) return;
+            const float r = juce::jlimit (0.0f, 11.0f, v / a);
+            if (completeGesture) shareAtt->setValueAsCompleteGesture (r);
+            else shareAtt->setValueAsPartOfGesture (r);
+        }
+
+        ParamKnob knob;
+        juce::RangedAudioParameter& share;
+        juce::RangedAudioParameter& amount;
+        std::unique_ptr<juce::ParameterAttachment> shareAtt, amountAtt;
+        bool updating = false, dragging = false;
+    };
+
+    UniqueVintageProcessor& proc;
+    ShareKnob supp, harm;
+    PillButton eqPill { "EQ", 10.5f, 1.0f, Weight::Bold };
+    ValueSlider eq;
+    SegmentedSwitch phase { "NATURAL", "LINEAR" };
+    ResetButton reset;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> eqOnAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> eqAtt;
+    std::unique_ptr<juce::ParameterAttachment> phaseAtt;
+};
+
+//==============================================================================
 class UVPEditor::Faceplate final : public juce::Component
 {
 public:
@@ -164,9 +310,19 @@ public:
             osPill.setLabel (kOsNames[juce::jlimit (0, 4, juce::roundToInt (v))]);
         });
 
-        // ---- suppression meter
+        // ---- suppression meter, and the ADV box that opens over it
         addAndMakeVisible (vu);
         vu.setBounds (760 - 126, 340 - 126, 252, 252);
+        adv.setClickingTogglesState (true);
+        addAndMakeVisible (adv);
+        adv.setBounds (680, 162, 40, 40);
+        adv.onClick = [this] { showAdv (adv.getToggleState()); };
+        addChildComponent (advPanel);
+        advPanel.setBounds (612, 214, 296, 312);
+        advPanel.onTypeIn = [this] (juce::Point<float> at, int width, const juce::String& text, std::function<void (const juce::String&)> commit)
+        {
+            openEntryText (at.translated ((float) advPanel.getX(), (float) advPanel.getY()), width, text, std::move (commit));
+        };
 
         // ---- Q slider
         q.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -247,7 +403,8 @@ public:
         const auto p0 = polar (420.0f, 352.0f, 154.0f, -135.0f), p1 = polar (420.0f, 352.0f, 154.0f, 135.0f);
         drawText (g, "0", p0.x - 4.0f, p0.y + 8.0f, font (Weight::SemiBold, 17.0f), col::ink);
         drawText (g, "11", p1.x + 4.0f, p1.y + 8.0f, font (Weight::SemiBold, 17.0f), col::ink);
-        drawText (g, "SUPPRESSION VU", 760.0f, 528.0f, font (Weight::Bold, 15.0f, 3.2f), col::ink);
+        if (! advPanel.isVisible())
+            drawText (g, "SUPPRESSION VU", 760.0f, 528.0f, font (Weight::Bold, 15.0f, 3.2f), col::ink);
 
         drawText (g, "Q", 30.0f, 595.0f, font (Weight::Bold, 16.0f), col::ink, Anchor::Start);
         const auto small = font (Weight::SemiBold, 9.5f, 1.4f);
@@ -270,14 +427,28 @@ public:
         };
     }
 
-    /** Type-in box centred on `at` (faceplate coordinates); the typed value is clamped to the parameter. */
-    void openEntry (juce::RangedAudioParameter& p, juce::Point<float> at, int width, bool isFrequency,
-                    std::optional<float> offValue = std::nullopt, std::function<float (float)> constrain = {})
+    void showAdv (bool show)
+    {
+        adv.setToggleState (show, juce::dontSendNotification);
+        advPanel.setVisible (show);
+        vu.setVisible (! show);
+        repaint();
+    }
+
+    /** Type-in box centred on `at` (faceplate coordinates). */
+    void openEntryText (juce::Point<float> at, int width, const juce::String& text, std::function<void (const juce::String&)> commit)
     {
         constexpr int h = 30;
         auto area = juce::Rectangle<int> (width, h).withCentre (at.roundToInt());
         area = area.constrainedWithin ({ 4, 4, kWidth - 8, kMainHeight - 8 });
-        entry.open (area, p.getCurrentValueAsText(), [&p, isFrequency, offValue, constrain] (const juce::String& text)
+        entry.open (area, text, std::move (commit));
+    }
+
+    /** Type-in for a parameter; the typed value is clamped to it. */
+    void openEntry (juce::RangedAudioParameter& p, juce::Point<float> at, int width, bool isFrequency,
+                    std::optional<float> offValue = std::nullopt, std::function<float (float)> constrain = {})
+    {
+        openEntryText (at, width, p.getCurrentValueAsText(), [&p, isFrequency, offValue, constrain] (const juce::String& text)
         {
             if (auto v = uvp::parseTypedValue (text, isFrequency, offValue))
                 setFromTyped (p, constrain != nullptr ? constrain (*v) : *v);
@@ -296,10 +467,11 @@ public:
     ParamKnob mix { "MIX", 21.0f, 4.0f, false, 53.0f, 11.0f, 1.8f };
     ParamKnob drive { "DRIVE", 13.0f, 3.0f, true, 34.0f, 9.5f, 1.4f };
     ParamKnob amount { "AMOUNT", 116.0f, 10.0f, false, 176.0f, 15.0f, 3.2f, Weight::Bold, true };
-    RoundButton ag { "AG" };
+    RoundButton ag { "AG" }, adv { "ADV" };
     ModeButton even { "EVEN" }, odd { "ODD" }, hectic { "HECTIC" }, mc { "MC" };
     MoreColourPanel mcPanel;
     VuMeter vu;
+    AdvPanel advPanel { proc };
     ValueSlider q;
     FilterRange filter;
     ExpandButton expand;

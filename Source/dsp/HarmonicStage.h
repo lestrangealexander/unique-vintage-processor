@@ -6,6 +6,7 @@
 
 #include <juce_dsp/juce_dsp.h>
 #include "AnalogModels.h"
+#include "Oversampler.h"
 
 namespace uvp
 {
@@ -46,7 +47,7 @@ private:
 
     double fs = 48000.0;
     int numCh = 2, maxBlock = 512;
-    std::array<std::unique_ptr<juce::dsp::Oversampling<float>>, kNumOsChoices> os;
+    std::array<std::unique_ptr<Oversampler>, kNumOsChoices> os;
     std::array<int, kNumOsChoices> osLatency {};
     int maxLatency = 0, osIdx = 2, requestedOs = 2;
     double fsOs = 192000.0;
